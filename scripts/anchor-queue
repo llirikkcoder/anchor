@@ -320,6 +320,12 @@ def write_role(t: dict, tree: str, orch: str) -> None:
                 f"- Каждый блокер — ещё и запись в таблицу вопросов {open(board).read().strip()}\n"
                 f"  (ArtifactData, коллекция questions; поля и запреты — workers.md,\n"
                 f"  «Блокер — в общую таблицу вопросов»). Ответ читай оттуда же.\n")
+        tg = os.path.join(os.path.dirname(board), "tg-chat")
+        f.write(
+            f"- Telegram человека для неотвеченных вопросов — {tg}.\n"
+            + ("" if os.path.exists(tg) else
+               "  Файла нет: первым делом спроси у человека его Telegram id (число)\n"
+               f"  и запиши одной строкой в {tg} (workers.md, «Человек отошёл»).\n"))
     files = ["CLAUDE.local.md"]
     if t["kind"] == "codex":
         agents = os.path.join(tree, "AGENTS.md")

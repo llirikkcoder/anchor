@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""
+anchor-tg-send — отправить человеку в Telegram текст из stdin (неотвеченный
+вопрос, workers.md «Человек отошёл»).
+
+Кому: число из файла anchor/tg-chat в общем каталоге git (его спрашивают у
+человека один раз). Чем: бот, токен — строка TELEGRAM_BOT_TOKEN=… в файле из
+ANCHOR_TG_ENV. Токен на экран не выводится.
+
+  echo "<текст>" | anchor-tg-send       код 0 — отправлено
+"""
+import json, os, subprocess, sys, urllib.parse, urllib.request
+
+common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        capture_output=True, text=True).stdout.strip()
+chat_file = os.path.join(common, "anchor", "tg-chat")
+if not os.path.exists(chat_file):
+    sys.exit(f"нет {chat_file}: спроси у человека его Telegram id и запиши туда одной строкой")
+env = os.path.expanduser(os.environ.get("ANCHOR_TG_ENV", ""))
+if not env or not os.path.exists(env):
+    sys.exit("ANCHOR_TG_ENV не указывает на файл с TELEGRAM_BOT_TOKEN=…")
+tok = next((l.split("=", 1)[1].strip() for l in open(env) if l.startswith("TELEGRAM_BOT_TOKEN=")), "")
+if not tok:
+    sys.exit(f"в {env} нет TELEGRAM_BOT_TOKEN")
+text = sys.stdin.read().strip()
+if not text:
+    sys.exit("пустой текст")
+data = urllib.parse.urlencode({"chat_id": open(chat_file).read().strip(), "text": text[:4000]}).encode()
+try:
+    r = json.load(urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/sendMessage", data, timeout=20))
+except Exception as e:  # текст ошибки без URL с токеном
+    sys.exit(f"не отправлено: {type(e).__name__}")
+if not r.get("ok"):
+    sys.exit(f"не отправлено: {r.get('description')}")
+print("отправлено, message_id", r["result"]["message_id"])
