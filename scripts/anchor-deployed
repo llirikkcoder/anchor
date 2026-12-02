@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""
+anchor-deployed — какие тикеты приехали на стенд с выкаткой (closing.md
+«После выкатки — пакетом в проверку»).
+
+ЗАЧЕМ. Тикет переводят в «на проверку» после выкатки, а не после слияния:
+до выкатки проверять нечего. По одному это делают через раз — тикет висит
+«готов к выкатке», хотя давно на стенде, и проверяющий его не видит. Скрипт
+берёт коды тикетов из заголовков и тел коммитов между прошлым выкаченным
+тегом и новым; оркестратор переводит все разом, в каждый — комментарий с
+тегом. Решение, переводить ли тикет (например, правка лишь документа),
+остаётся за оркестратором: скрипт только перечисляет.
+
+  anchor-deployed <прошлый тег> <новый тег>
+  ANCHOR_CODE_RE='[A-Z][A-Z0-9]+-[0-9]+'   шаблон кода (по умолчанию такой)
+Печатает «КОД  коммитов  первый заголовок». Только читает.
+"""
+import os, re, subprocess, sys
+
+if len(sys.argv) != 3:
+    sys.exit(__doc__)
+old, new = sys.argv[1:]
+code_re = re.compile(os.environ.get("ANCHOR_CODE_RE", r"\b[A-Z][A-Z0-9]+-[0-9]+\b"))
+p = subprocess.run(["git", "log", "--format=%H%x1f%s%x1f%b%x1e", f"{old}..{new}"],
+                   capture_output=True, text=True)
+if p.returncode:
+    sys.exit(p.stderr.strip() or "git log не сработал")
+
+seen = {}
+for rec in p.stdout.split("\x1e"):
+    if not rec.strip():
+        continue
+    _, subj, body = (rec.strip("\n").split("\x1f") + ["", ""])[:3]
+    # Только коды в начале заголовка («AS-2791: …», «AS-2787 followup»): в теле и
+    # середине заголовка — упоминания соседей, номера тестов, годы (03.12: шум
+    # AUD-06, HAQ-2026, тикеты из тел коммитов).
+    m = re.match(r"\s*(?:\[?(?:Merge branch '|feature/|fix/)?)?(" + code_re.pattern.strip("\\b") + r")", subj)
+    for code in ([m.group(1)] if m else []):
+        n, first = seen.get(code, (0, subj))
+        seen[code] = (n + 1, first)
+
+for code, (n, subj) in sorted(seen.items()):
+    print(f"{code}\t{n}\t{subj[:90]}")
+if not seen:
+    print(f"в {old}..{new} кодов тикетов нет")

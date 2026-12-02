@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""
+anchor-close-guard — можно ли закрывать тикет или тему (closing.md «Перед
+закрытием — проверка хвостов»).
+
+ЗАЧЕМ. Закрытие тикета выглядит одной командой, а ломает чужую работу:
+02.12.2026 оркестратор закрыл тикет, на котором висел открытый MR соседа с
+неслитой веткой. Проверка ищет хвосты по коду тикета (или имени ветки) там,
+где их видно без памяти сессии:
+  — ветки в origin с ключом в имени, работы которых нет в main;
+  — деревья с такой веткой: незакоммиченное, неслитое;
+  — открытые PR (gh, GitHub) или MR (glab, GitLab) с ключом в ветке или заголовке;
+  — живые панели herdr внутри этих деревьев.
+
+«Работы нет в main» — слияние ветки с origin/main даёт то же дерево, что сам
+main: так ловится и squash-слияние, которое git log не видит.
+
+  anchor-close-guard AS-2397        код 0 — хвостов нет, 1 — печатает хвосты,
+                                    2 — что-то проверить не удалось (это не «чисто»)
+Только читает (кроме git fetch --prune).
+"""
+import json, os, re, subprocess, sys
+
+
+def run(*cmd, timeout=60):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 99, str(e)
+
+
+if len(sys.argv) != 2:
+    sys.exit(__doc__)
+key = sys.argv[1]
+pat = re.compile(r"(?<![0-9A-Za-z])" + re.escape(key) + r"(?![0-9])", re.I)
+tails, unchecked = [], []
+
+run("git", "fetch", "-q", "--prune", "origin")
+main_tree = run("git", "rev-parse", "origin/main^{tree}")[1].strip()
+
+
+def unmerged(ref):
+    rc, out = run("git", "merge-tree", "--write-tree", "origin/main", ref)
+    return rc != 0 or out.split("\n", 1)[0].strip() != main_tree
+
+
+rc, out = run("git", "for-each-ref", "refs/remotes/origin", "--format=%(refname:short)")
+for ref in out.split():
+    if pat.search(ref) and ref != "origin/HEAD" and unmerged(ref):
+        tails.append(f"ветка {ref}: работа не в main")
+
+trees, cur = [], {}
+for line in run("git", "worktree", "list", "--porcelain")[1].splitlines() + [""]:
+    if not line:
+        if cur:
+            trees.append(cur)
+        cur = {}
+    elif line.startswith("worktree "):
+        cur["path"] = os.path.realpath(line[9:])
+    elif line.startswith("branch "):
+        cur["branch"] = line[7:].removeprefix("refs/heads/")
+mine = [t for t in trees[1:] if pat.search(t.get("branch", "")) or pat.search(os.path.basename(t["path"]))]
+for t in mine:
+    if run("git", "-C", t["path"], "status", "--porcelain")[1].strip():
+        tails.append(f"дерево {t['path']}: незакоммиченное")
+    if t.get("branch") and unmerged(t["branch"]):
+        tails.append(f"дерево {t['path']} ({t['branch']}): коммиты не в main")
+
+try:
+    agents = json.loads(run("herdr", "agent", "list")[1] or "{}").get("result", {}).get("agents", [])
+except json.JSONDecodeError:
+    agents = []
+for t in mine:
+    for a in agents:
+        cwd = os.path.realpath(a.get("cwd") or "/")
+        if cwd == t["path"] or cwd.startswith(t["path"] + os.sep):
+            tails.append(f"панель {a['pane_id']} ({a.get('agent_status')}) в {t['path']}")
+
+url = run("git", "remote", "get-url", "origin")[1]
+if "github.com" in url:
+    rc, out = run("gh", "pr", "list", "--state", "open", "--limit", "200",
+                  "--json", "number,title,headRefName,url")
+    if rc == 0:
+        for p in json.loads(out or "[]"):
+            if pat.search(p["title"]) or pat.search(p["headRefName"]):
+                tails.append(f"открытый PR #{p['number']} {p['headRefName']}: {p['url']}")
+    else:
+        unchecked.append("PR (gh не ответил)")
+elif "gitlab" in url:
+    rc, out = run("glab", "mr", "list", "-F", "json", "-P", "100")
+    if rc == 0:
+        for m in json.loads(out or "[]"):
+            if pat.search(m["title"]) or pat.search(m["source_branch"]):
+                tails.append(f"открытый MR !{m['iid']} {m['source_branch']}: {m['web_url']}")
+    else:
+        unchecked.append("MR (glab не ответил)")
+else:
+    unchecked.append("PR/MR (хостинг не GitHub и не GitLab)")
+
+for t in tails:
+    print(t)
+for u in unchecked:
+    print(f"не проверено: {u}")
+if not tails and not unchecked:
+    print(f"{key}: хвостов нет")
+sys.exit(1 if tails else 2 if unchecked else 0)
