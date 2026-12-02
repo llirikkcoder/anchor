@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""
+anchor-loop-done — можно ли оркестратору остановить свой цикл обхода.
+
+ЗАЧЕМ. Цикл обхода (cron в сессии оркестратора) останавливается не по
+ощущению «все ждут», а по проверяемому признаку: воркеров нет и деревьев нет.
+02.12.2026 оркестратор час отвечал на срабатывания цикла одной строкой про
+выкатку и не читал панели — воркеры стояли с готовой работой. Пока скрипт
+печатает хоть одну строку, цикл продолжается полным обходом.
+
+Признак «пусто» — оба условия:
+  — в репозитории нет связанных worktree, кроме перечисленных в ANCHOR_KEEP;
+  — в herdr нет живой панели агента, чей каталог лежит внутри такого дерева.
+
+ANCHOR_KEEP — постоянные роли, которые цикл не ждёт (ревьюер и т. п.):
+имена веток или пути деревьев через запятую.
+
+Запуск из каталога репозитория:
+  anchor-loop-done        печатает, что осталось; код 0 — пусто, 1 — нет
+Ничего не меняет: только читает.
+"""
+import json, os, subprocess, sys
+
+
+def sh(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+keep = {k.strip() for k in os.environ.get("ANCHOR_KEEP", "").split(",") if k.strip()}
+
+trees, cur = [], {}
+for line in sh("git", "worktree", "list", "--porcelain").splitlines() + [""]:
+    if not line:
+        if cur:
+            trees.append(cur)
+        cur = {}
+    elif line.startswith("worktree "):
+        cur["path"] = os.path.realpath(line[9:])
+    elif line.startswith("branch "):
+        cur["branch"] = line[7:].removeprefix("refs/heads/")
+
+linked = [t for t in trees[1:]  # первый — основное дерево
+          if t["path"] not in keep and t.get("branch") not in keep
+          and os.path.realpath(t["path"]) not in {os.path.realpath(os.path.expanduser(k)) for k in keep}]
+
+try:
+    agents = json.loads(sh("herdr", "agent", "list") or "{}").get("result", {}).get("agents", [])
+except json.JSONDecodeError:
+    agents = []
+
+left = []
+for t in linked:
+    panes = [a["pane_id"] for a in agents
+             if os.path.realpath(a.get("cwd") or "/").startswith(t["path"] + os.sep)
+             or os.path.realpath(a.get("cwd") or "/") == t["path"]]
+    left.append(f"дерево {t['path']} ({t.get('branch', '?')})"
+                + (f" — панели: {', '.join(panes)}" if panes else " — панели нет, убрать дерево"))
+
+for line in left:
+    print(line)
+sys.exit(1 if left else 0)
