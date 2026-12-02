@@ -8,9 +8,14 @@ anchor-loop-done — можно ли оркестратору остановит
 выкатку и не читал панели — воркеры стояли с готовой работой. Пока скрипт
 печатает хоть одну строку, цикл продолжается полным обходом.
 
-Признак «пусто» — оба условия:
+Признак «пусто» — все условия:
   — в репозитории нет связанных worktree, кроме перечисленных в ANCHOR_KEEP;
-  — в herdr нет живой панели агента, чей каталог лежит внутри такого дерева.
+  — в herdr нет живой панели агента, чей каталог лежит внутри такого дерева;
+  — нет открытых PR/MR (gh или glab, что отвечает в этом репозитории).
+03.12.2026 шесть MR второго оркестратора висели без ревью: ревьюер после
+перезапуска сессии потерял свою очередь, а обход смотрел только деревья.
+Открытый MR — незаконченная тема, даже если его автор не наш воркер.
+ANCHOR_NO_MR=1 — не проверять PR/MR (нет gh/glab).
 
 ANCHOR_KEEP — постоянные роли, которые цикл не ждёт (ревьюер и т. п.):
 имена веток или пути деревьев через запятую.
@@ -58,6 +63,24 @@ for t in linked:
              or os.path.realpath(a.get("cwd") or "/") == t["path"]]
     left.append(f"дерево {t['path']} ({t.get('branch', '?')})"
                 + (f" — панели: {', '.join(panes)}" if panes else " — панели нет, убрать дерево"))
+
+if os.environ.get("ANCHOR_NO_MR") != "1":
+    prs = None
+    for cmd, fields in ((["gh", "pr", "list", "--state", "open", "--json", "number,title,author"], "gh"),
+                        (["glab", "mr", "list", "-F", "json", "-P", "100"], "glab")):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if out.returncode == 0 and out.stdout.strip().startswith("["):
+            prs = [(f"#{x['number']}" if fields == "gh" else f"!{x['iid']}", x["title"],
+                    (x.get("author") or {}).get("login") or (x.get("author") or {}).get("username", "?"))
+                   for x in json.loads(out.stdout)]
+            break
+    if prs is None:
+        left.append("PR/MR не проверены (gh и glab не ответили) — ANCHOR_NO_MR=1, если их здесь нет")
+    for num, title, who in prs or []:
+        left.append(f"открыт {num} ({who}): {title[:80]} — нужен хозяин и следующий шаг")
 
 for line in left:
     print(line)
