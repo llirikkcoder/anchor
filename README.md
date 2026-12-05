@@ -33,7 +33,9 @@
 | `/anchor-done` | `commands/anchor-done.md` | Свести в main, убрать worktree, ветку и вкладку, закрыть якорь |
 | Скилл `anchor` | `skills/anchor/SKILL.md` | Как работать по схеме, включая работу с dispatch и соседними сессиями |
 | Очередь тяжёлых команд | `scripts/heavy` | `heavy <команда>`: тесты и сборка воркеров по очереди, не больше `HEAVY_SLOTS` разом (по умолчанию 1) |
-| Сигнал готовности | `scripts/worker-done` | Воркер сдаёт тему: push, PR, итог в якорь, маркер `.anchor/done.json`; оркестратор ждёт маркер (`--wait`), а не статус herdr |
+| Сигнал готовности | `scripts/worker-done` | Воркер сдаёт тему: префлайт-гейты (`.anchor/gates`, отключается `--skip-gates`), push, PR, итог в якорь, маркер `.anchor/done.json`, телеметрия в `~/.anchor/metrics.jsonl`; оркестратор ждёт маркер (`--wait`), а не статус herdr |
+| Телеметрия запусков | `scripts/anchor-metrics` | Сводка по запускам воркеров из `~/.anchor/metrics.jsonl`: доля `done`/`not_done`, гейты, длительность (`--last`, `--anchor`, `--json`) |
+| Петля оптимизации | `scripts/anchor-eval-loop` | Цикл в духе `autoresearch`: замер `--metric-cmd` → шаг `--step-cmd` → коммит при улучшении или откат (`--iters`, `--lower`/`--higher`); подходит и под `promptfoo` evals |
 | Конец цикла обхода | `scripts/anchor-loop-done` | Можно ли снять цикл обхода оркестратора: код 0 — нет деревьев тем и панелей в них (постоянные роли — `ANCHOR_KEEP`); иначе печатает, что осталось |
 | Вопрос в Telegram | `scripts/anchor-tg-send` | Неотвеченный за 20 минут вопрос — человеку в Telegram: id из `anchor/tg-chat` (спрашивают у человека один раз), токен бота — файл из `ANCHOR_TG_ENV` |
 | Состояние воркера | `scripts/worker-state` | Воркер отмечает `working/waiting/stuck`; `--show` сводит отметку, статус herdr и время, «застрял» — не по одному признаку |
