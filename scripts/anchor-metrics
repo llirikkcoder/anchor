@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""
+anchor-metrics — сводка по запускам воркеров из ~/.anchor/metrics.jsonl.
+
+ЗАЧЕМ. Без наблюдаемости (observability) непонятно, какая доля тем сдаётся с
+первого раза, сколько времени уходит на цикл и проходят ли префлайт-гейты.
+`worker-done` дописывает по одной строке JSON на каждый запуск, а этот скрипт
+показывает общую картину.
+
+  anchor-metrics                сводка и последние 10 запусков
+  anchor-metrics --last 25      показать последние 25 запусков
+  anchor-metrics --anchor ID    фильтр по якорю (подстрока)
+  anchor-metrics --json         вывести сводку в JSON
+"""
+import argparse
+import json
+import os
+import statistics
+import sys
+from collections import Counter
+
+
+def fmt_dur(sec):
+    if sec is None:
+        return "—"
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec}с"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}м {s}с"
+    h, m = divmod(m, 60)
+    return f"{h}ч {m}м"
+
+
+def main():
+    p = argparse.ArgumentParser(description="Сводка телеметрии anchor (~/.anchor/metrics.jsonl)")
+    p.add_argument("--last", type=int, default=10, help="Сколько последних запусков показать (по умолчанию 10)")
+    p.add_argument("--anchor", default="", help="Фильтр по id якоря")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Вывести JSON")
+    args = p.parse_args()
+
+    path = os.environ.get("ANCHOR_METRICS_FILE", os.path.expanduser("~/.anchor/metrics.jsonl"))
+    if not os.path.isfile(path):
+        print(f"anchor-metrics: нет файла телеметрии ({path})")
+        sys.exit(0)
+
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if args.anchor and args.anchor not in (rec.get("anchor") or ""):
+                continue
+            rows.append(rec)
+
+    if not rows:
+        print("anchor-metrics: записей не найдено")
+        sys.exit(0)
+
+    total = len(rows)
+    done_cnt = sum(1 for r in rows if r.get("status") == "done")
+    not_done_cnt = total - done_cnt
+    gates_cnt = Counter(r.get("gates") or "none" for r in rows)
+    kinds_cnt = Counter(r.get("kind") or "unknown" for r in rows)
+    durs = [r["duration_sec"] for r in rows if isinstance(r.get("duration_sec"), (int, float))]
+
+    summary = {
+        "total": total,
+        "done": done_cnt,
+        "not_done": not_done_cnt,
+        "done_rate": round(done_cnt / total, 3),
+        "gates": dict(gates_cnt),
+        "kinds": dict(kinds_cnt),
+        "avg_duration_sec": round(statistics.mean(durs), 1) if durs else None,
+        "median_duration_sec": round(statistics.median(durs), 1) if durs else None,
+        "recent": rows[-args.last:] if args.last > 0 else [],
+    }
+
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return
+
+    print(f"📊 anchor-metrics ({path})")
+    print(f"   запусков: {total} | done: {done_cnt} ({summary['done_rate']*100:.0f}%) | not_done: {not_done_cnt}")
+    print(f"   гейты: " + ", ".join(f"{k}={v}" for k, v in gates_cnt.items()))
+    print(f"   агенты: " + ", ".join(f"{k}={v}" for k, v in kinds_cnt.items()))
+    if durs:
+        print(f"   длительность: среднее {fmt_dur(summary['avg_duration_sec'])}, медиана {fmt_dur(summary['median_duration_sec'])}")
+
+    if args.last > 0:
+        print(f"\nПоследние {min(args.last, total)}:")
+        for r in reversed(rows[-args.last:]):
+            st = "✓" if r.get("status") == "done" else "✗"
+            print(f"  {st} {r.get('at','')} | {r.get('anchor','?')} | gates={r.get('gates','none')} | {fmt_dur(r.get('duration_sec'))}")
+
+
+if __name__ == "__main__":
+    main()
