@@ -244,7 +244,8 @@ def write_settings(t: dict, tree: str) -> None:
     plugins = cfg.setdefault("enabledPlugins", {})
     for name in t.get("disable_plugins", PLUGINS_OFF):
         plugins[name] = False
-    cfg["enabledMcpjsonServers"] = []
+    cfg["enableAllProjectMcpServers"] = False
+    cfg["enabledMcpjsonServers"] = t.get("mcp_servers", [])
     extra = [os.path.abspath(tr["path"]) for tr in t["trees"][1:]]
     if extra:
         perms = cfg.setdefault("permissions", {})
@@ -312,7 +313,11 @@ def write_role(t: dict, tree: str, orch: str) -> None:
             f"- Вопрос или блок, который не решить самому, — "
             f"`{HERE}/worker-done --not-done \"<вопрос>\"` и стоп.\n"
             f"  Решения за людей не принимай; слияние, миграции и прод — не твои.\n"
-            f"- Постановка темы — первое сообщение сессии и `bd show {t['anchor']}`.\n")
+            f"- Постановка темы — первое сообщение сессии и `bd show {t['anchor']}`.\n"
+            f"- Контекст (Context Mode): если есть `graphify-out/GRAPH_REPORT.md` — читай\n"
+            f"  его до `grep`; в больших файлах читай нужные строки, а не весь файл.\n"
+            f"- Самопроверка перед сдачей (`spec → test → review`): до `worker-done` сверь\n"
+            f"  `git diff --stat origin/main...HEAD` с постановкой и прогони тесты/гейты.\n")
         board = os.path.join(sh("git", "-C", tree, "rev-parse", "--path-format=absolute",
                                 "--git-common-dir").strip(), "anchor", "questions-board")
         if os.path.exists(board):
