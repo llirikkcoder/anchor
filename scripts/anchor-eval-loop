@@ -77,6 +77,8 @@ def main() -> None:
     g.add_argument("--lower", action="store_true", help="Меньше = лучше")
     p.add_argument("--anchor", default="", help="ID якоря beads для итогового комментария")
     p.add_argument("--tree", default=".", help="Путь к git worktree")
+    p.add_argument("--repeat-limit", type=int, default=2,
+                   help="Стоп, если один и тот же результат повторяется N раз подряд (0 — выкл)")
     args = p.parse_args()
 
     tree = os.path.abspath(args.tree)
@@ -99,6 +101,8 @@ def main() -> None:
 
     kept = 0
     reverted = 0
+    last_outcome = None
+    repeat_streak = 0
     for i in range(1, args.iters + 1):
         print(f"\n--- Итерация {i}/{args.iters} (best={best}) ---", flush=True)
         step = subprocess.run(["sh", "-c", args.step_cmd], cwd=tree)
@@ -136,6 +140,17 @@ def main() -> None:
                 "score": score,
                 "best": best,
             }, ensure_ascii=False) + "\n")
+
+        if status != "kept" and args.repeat_limit > 0:
+            outcome = (status, score)
+            repeat_streak = repeat_streak + 1 if outcome == last_outcome else 1
+            last_outcome = outcome
+            if repeat_streak >= args.repeat_limit:
+                print(f"early-stop: одинаковый неуспешный результат {repeat_streak} раза подряд ({outcome}) — петля больше не учится")
+                break
+        else:
+            last_outcome = None
+            repeat_streak = 0
 
     summary = f"eval-loop: {baseline} → {best} (принято {kept}, откачено {reverted} из {args.iters})"
     print(f"\n{summary}")

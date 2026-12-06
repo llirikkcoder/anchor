@@ -68,6 +68,12 @@ if [ -n "$here" ] && [ "$here" != "$root" ] && [ ! -f "$here/.anchor/started_at"
   fi
 fi
 
+# Память тупиков (DEAD ENDS) — чтобы после компакции/рестарта не повторять провальные попытки
+if [ -n "$here" ] && [ -s "$here/.anchor/dead-ends.md" ]; then
+  printf '\n🚫 Тупики прошлых попыток (не повторять):\n'
+  tail -n 15 "$here/.anchor/dead-ends.md"
+fi
+
 command -v bd >/dev/null 2>&1 || exit 0
 
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || exit 0
