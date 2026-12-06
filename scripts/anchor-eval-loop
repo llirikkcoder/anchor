@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+anchor-eval-loop — петля экспериментов в духе Karpathy autoresearch.
+
+ЗАЧЕМ. В задачах оптимизации (промпты RAG, eval-скоры в promptfoo, скорость
+сборки/тестов) линейный проход «сделал → PR» не работает: нужна серия
+гипотез против фиксированной числовой метрики. Скрипт крутит цикл:
+  1. Снимает baseline командой --metric-cmd (последнее число в выводе).
+  2. На каждой итерации запускает --step-cmd (агент или скрипт правки).
+  3. Повторно меряет метрику: если лучше — коммит, если хуже/сломано —
+     откат к последнему удачному коммиту (`git reset --hard`).
+
+  anchor-eval-loop --metric-cmd "<команда>" --step-cmd "<команда>"
+      --iters 5                 число итераций (по умолчанию 5)
+      --lower                   меньше = лучше (время, ошибки, latency)
+      --higher                  больше = лучше (по умолчанию: accuracy, score)
+      --anchor <id>             записать итог серии в комментарий beads
+      --tree <путь>             каталог worktree (по умолчанию текущий)
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+
+NUM_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+
+def die(msg: str) -> None:
+    print(f"anchor-eval-loop: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git(tree: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    r = subprocess.run(["git", "-C", tree, *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)}: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def measure(cmd: str, tree: str) -> float | None:
+    r = subprocess.run(["sh", "-c", cmd], cwd=tree, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        m = NUM_RE.findall(ln)
+        if m:
+            return float(m[-1])
+    return None
+
+
+def ensure_exclude(tree: str, pat: str) -> None:
+    ex = os.path.join(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip(),
+                      "info", "exclude")
+    os.makedirs(os.path.dirname(ex), exist_ok=True)
+    have = open(ex, encoding="utf-8").read().splitlines() if os.path.exists(ex) else []
+    if pat not in have:
+        with open(ex, "a", encoding="utf-8") as f:
+            f.write(pat + "\n")
+
+
+def revert_changes(tree: str) -> None:
+    git(tree, "reset", "--hard", "HEAD")
+    git(tree, "clean", "-fd", "-e", ".anchor/")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Оптимизационная петля autoresearch для anchor")
+    p.add_argument("--metric-cmd", required=True, help="Команда замера (последнее число в stdout)")
+    p.add_argument("--step-cmd", required=True, help="Команда одного шага изменения")
+    p.add_argument("--iters", type=int, default=5, help="Максимум итераций (по умолчанию 5)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--higher", action="store_true", help="Больше = лучше (по умолчанию)")
+    g.add_argument("--lower", action="store_true", help="Меньше = лучше")
+    p.add_argument("--anchor", default="", help="ID якоря beads для итогового комментария")
+    p.add_argument("--tree", default=".", help="Путь к git worktree")
+    p.add_argument("--repeat-limit", type=int, default=2,
+                   help="Стоп, если один и тот же результат повторяется N раз подряд (0 — выкл)")
+    args = p.parse_args()
+
+    tree = os.path.abspath(args.tree)
+    branch = git(tree, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch in ("main", "master", "HEAD"):
+        die(f"ветка {branch}: петля запускается только в ветке темы, не в {branch}")
+    if git(tree, "status", "--porcelain", "--untracked-files=no").stdout.strip():
+        die("в дереве есть незакоммиченные правки — закоммить до старта, иначе откат их сотрёт")
+
+    os.makedirs(os.path.join(tree, ".anchor"), exist_ok=True)
+    ensure_exclude(tree, "/.anchor/eval-loop.jsonl")
+    log_path = os.path.join(tree, ".anchor", "eval-loop.jsonl")
+
+    lower_better = args.lower
+    best = measure(args.metric_cmd, tree)
+    if best is None:
+        die("baseline --metric-cmd не вернул число или упал")
+    baseline = best
+    print(f"anchor-eval-loop: baseline = {baseline} ({'меньше' if lower_better else 'больше'} = лучше)")
+
+    kept = 0
+    reverted = 0
+    last_outcome = None
+    repeat_streak = 0
+    for i in range(1, args.iters + 1):
+        print(f"\n--- Итерация {i}/{args.iters} (best={best}) ---", flush=True)
+        step = subprocess.run(["sh", "-c", args.step_cmd], cwd=tree)
+        dirty = git(tree, "status", "--porcelain").stdout.strip()
+        if not dirty:
+            print(f"итерация {i}: изменений нет, пропуск")
+            continue
+        if step.returncode != 0:
+            print(f"итерация {i}: step-cmd упал ({step.returncode}), откат")
+            revert_changes(tree)
+            reverted += 1
+            status = "step_failed"
+            score = None
+        else:
+            score = measure(args.metric_cmd, tree)
+            improved = score is not None and ((score < best) if lower_better else (score > best))
+            if improved:
+                git(tree, "add", "-A")
+                git(tree, "commit", "-q", "-m", f"eval-loop iter {i}: {best} -> {score}")
+                print(f"✓ улучшение: {best} → {score} (закоммичено)")
+                best = score
+                kept += 1
+                status = "kept"
+            else:
+                print(f"✗ без улучшения (score={score}, best={best}), откат")
+                revert_changes(tree)
+                reverted += 1
+                status = "reverted"
+
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "iter": i,
+                "status": status,
+                "score": score,
+                "best": best,
+            }, ensure_ascii=False) + "\n")
+
+        if status != "kept" and args.repeat_limit > 0:
+            outcome = (status, score)
+            repeat_streak = repeat_streak + 1 if outcome == last_outcome else 1
+            last_outcome = outcome
+            if repeat_streak >= args.repeat_limit:
+                print(f"early-stop: одинаковый неуспешный результат {repeat_streak} раза подряд ({outcome}) — петля больше не учится")
+                break
+        else:
+            last_outcome = None
+            repeat_streak = 0
+
+    summary = f"eval-loop: {baseline} → {best} (принято {kept}, откачено {reverted} из {args.iters})"
+    print(f"\n{summary}")
+    if args.anchor:
+        subprocess.run(["bd", "comments", "add", args.anchor, summary], capture_output=True)
+
+
+if __name__ == "__main__":
+    main()

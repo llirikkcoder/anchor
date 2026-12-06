@@ -20,7 +20,8 @@
 #
 # --title "<заголовок PR>" (по умолчанию «<якорь>: <заголовок якоря>»),
 # --anchor <id> (по умолчанию — из имени ветки, как у хука старта),
-# --base <ветка> (по умолчанию main).
+# --base <ветка> (по умолчанию main),
+# --skip-gates (не гонять .anchor/gates перед push, если уже проверено).
 #
 # Маркер — .anchor/done.json в каждом дереве темы: якорь, ветки, PR, итог,
 # «сделано/не сделано», время. Файл не версионируется: строка в
@@ -65,12 +66,13 @@ PY
 fi
 
 # --- Разбор ключей ------------------------------------------------------------
-summary=; status="done"; title=; anchor=; base=main
+summary=; status="done"; title=; anchor=; base=main; skip_gates=0
 trees=(); prs=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    --not-done) status=not_done; shift ;;
-    --pr)       prs+=("${2:?--pr без значения}"); shift 2 ;;
+    --not-done)   status=not_done; shift ;;
+    --skip-gates) skip_gates=1; shift ;;
+    --pr)         prs+=("${2:?--pr без значения}"); shift 2 ;;
     --tree)     trees+=("${2:?--tree без значения}"); shift 2 ;;
     --title)    title=${2:?--title без значения}; shift 2 ;;
     --anchor)   anchor=${2:?--anchor без значения}; shift 2 ;;
@@ -122,6 +124,79 @@ except Exception:
     pass')
 [ -n "$atitle" ] || die "якоря $anchor в beads нет (BEADS_DIR=${BEADS_DIR:-не задан})"
 [ -n "$title" ] || title="$anchor: $atitle"
+
+# --- Preflight-гейты (.anchor/gates) ------------------------------------------
+# Самопроверка воркера до push и PR: если в дереве есть .anchor/gates, гоняем
+# гейты локально (через heavy, если есть), чтобы сломанный код не уезжал в PR.
+gates_status="none"
+if [ "$status" = "done" ]; then
+  if [ "$skip_gates" = "1" ]; then
+    gates_status="skipped"
+  else
+    here_dir=$(dirname "$0")
+    heavy_bin=${ANCHOR_HEAVY:-$here_dir/heavy}
+    for t in "${trees[@]}"; do
+      [ -f "$t/.anchor/gates" ] || continue
+      gates_status="passed"
+      HEAVY_BIN="$heavy_bin" BASE_REF="origin/$base" python3 - "$t" "$t/.anchor/gates" <<'PY' || die "$t: префлайт-гейты (.anchor/gates) не прошли — исправь или передай --not-done"
+import configparser, os, re, subprocess, sys
+
+tree, gates_path = sys.argv[1], sys.argv[2]
+cp = configparser.ConfigParser(allow_no_value=True, delimiters=("=",), interpolation=None,
+                               inline_comment_prefixes=("#",))
+cp.optionxform = str
+cp.read(gates_path)
+if not cp.has_section("gates"):
+    sys.exit(0)
+
+known = [re.compile(k) for k in (cp["known"].keys() if cp.has_section("known") else [])]
+env = os.environ.copy()
+if cp.has_section("env"):
+    for k, v in cp["env"].items():
+        if "{tree:" not in v:
+            env[k] = v
+
+heavy = os.environ.get("HEAVY_BIN", "")
+use_heavy = bool(heavy and os.path.isfile(heavy) and os.access(heavy, os.X_OK))
+
+def changed_files():
+    base_ref = os.environ.get("BASE_REF", "origin/main")
+    r = subprocess.run(["git", "-C", tree, "diff", "--name-only", f"{base_ref}...HEAD"],
+                       capture_output=True, text=True)
+    return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+
+for key, cmd in cp["gates"].items():
+    if key == "base" or key.endswith(".failures") or not cmd:
+        continue
+    fail_re_s = cp["gates"].get(f"{key}.failures")
+    run_cmd = [heavy, "sh", "-c", cmd] if use_heavy else ["sh", "-c", cmd]
+    print(f"worker-done: gate [{key}] → {cmd}", flush=True)
+    r = subprocess.run(run_cmd, cwd=tree, env=env, capture_output=True, text=True)
+    if r.returncode == 0:
+        continue
+    out = (r.stdout or "") + "\n" + (r.stderr or "")
+    saw_lines = []
+    if fail_re_s:
+        fail_re = re.compile(fail_re_s)
+        bad = [line for line in out.splitlines() if fail_re.search(line) and not any(k.search(line) for k in known)]
+        if not bad:
+            print(f"worker-done: gate [{key}] — только известные падения", flush=True)
+            continue
+        saw_lines = bad[:15]
+    else:
+        saw_lines = [ln for ln in out.splitlines() if ln.strip()][-15:]
+    fence = changed_files()
+    print(
+        f"\nEXPECTED: gate [{key}] exit 0 ({cmd})\n"
+        f"SAW:\n" + "\n".join(f"  {ln}" for ln in saw_lines) + "\n"
+        f"FENCE (изменённые файлы): {', '.join(fence[:10]) or 'нет'}\n",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+    done
+  fi
+fi
 
 # --- push и PR по каждому дереву ------------------------------------------------
 pr_lines=(); branches=()
@@ -186,30 +261,96 @@ word=$([ "$status" = "done" ] && echo "СДЕЛАНО" || echo "НЕ СДЕЛА�
 note=$(printf '%s: %s\nВетки: %s\nPR: %s' "$word" "$summary" "${branches[*]}" "${pr_lines[*]}")
 bd comments add "$anchor" "$note" >/dev/null || die "итог в якорь $anchor не записался"
 
-# --- Маркер ---------------------------------------------------------------------
+# --- Маркер и телеметрия --------------------------------------------------------
 at=$(now)
+now_epoch=$(date +%s)
+metrics_file=${ANCHOR_METRICS_FILE:-$HOME/.anchor/metrics.jsonl}
+mkdir -p "$(dirname "$metrics_file")"
+
 for t in "${trees[@]}"; do
   mkdir -p "$t/.anchor"
   ex="$(git -C "$t" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
   mkdir -p "$(dirname "$ex")"
-  for pat in /.anchor/done.json /.anchor/state.json; do
+  for pat in /.anchor/done.json /.anchor/state.json /.anchor/started_at; do
     grep -qxF "$pat" "$ex" 2>/dev/null || echo "$pat" >> "$ex"
   done
+  duration_sec=""
+  if [ -f "$t/.anchor/started_at" ]; then
+    started_ep=$(head -n 1 "$t/.anchor/started_at" 2>/dev/null | tr -dc '0-9')
+    if [ -n "$started_ep" ] && [ "$now_epoch" -ge "$started_ep" ] 2>/dev/null; then
+      duration_sec=$((now_epoch - started_ep))
+    fi
+  fi
+  risk_level=$(BASE_REF="origin/$base" python3 - "$t" <<'PY'
+import configparser, fnmatch, os, subprocess, sys
+tree = sys.argv[1]
+base_ref = os.environ.get("BASE_REF", "origin/main")
+r = subprocess.run(["git", "-C", tree, "diff", "--name-only", f"{base_ref}...HEAD"], capture_output=True, text=True)
+files = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+gates_p = os.path.join(tree, ".anchor", "gates")
+patterns = []
+if os.path.isfile(gates_p):
+    cp = configparser.ConfigParser(allow_no_value=True, delimiters=("=",), interpolation=None, inline_comment_prefixes=("#",))
+    cp.optionxform = str
+    try:
+        cp.read(gates_p)
+        if cp.has_section("risk"):
+            patterns = [k.strip() for k in cp["risk"].keys() if k.strip()]
+    except Exception:
+        pass
+if patterns and any(f.startswith(p) or fnmatch.fnmatch(f, p) for f in files for p in patterns):
+    print("high")
+elif files and all(f.endswith(".md") or f.startswith("docs/") for f in files):
+    print("low")
+else:
+    print("normal")
+PY
+  )
   ANCHOR="$anchor" STATUS="$status" SUMMARY="$summary" AT="$at" \
+  GATES="$gates_status" DURATION="$duration_sec" RISK="${risk_level:-normal}" \
   BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
   python3 - "$t/.anchor/done.json" <<'PY'
 import json, os, sys
 e = os.environ
 lines = lambda k: [x for x in e[k].splitlines() if x]
-json.dump({
+dur = int(e["DURATION"]) if e.get("DURATION", "").isdigit() else None
+payload = {
     "anchor": e["ANCHOR"], "status": e["STATUS"], "summary": e["SUMMARY"],
     "branches": lines("BRANCHES"), "prs": lines("PRS"), "at": e["AT"],
+    "gates": e.get("GATES", "none"),
+    "risk": e.get("RISK", "normal"),
+    "duration_sec": dur,
     "agent_pane": e.get("HERDR_PANE_ID", ""),
     # Кому сдаётся работа: оркестратор или воркер-родитель (anchor-status --mine).
     "orchestrator": e.get("ANCHOR_PARENT", ""),
-}, open(sys.argv[1], "w"), ensure_ascii=False, indent=2)
+}
+json.dump(payload, open(sys.argv[1], "w"), ensure_ascii=False, indent=2)
 PY
 done
+
+# Одна запись на запуск темы в общий журнал телеметрии (~/.anchor/metrics.jsonl)
+ANCHOR="$anchor" STATUS="$status" AT="$at" GATES="$gates_status" \
+DURATION="$duration_sec" KIND="${ANCHOR_KIND:-}" RISK="${risk_level:-normal}" \
+BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
+python3 - "$metrics_file" <<'PY' 2>/dev/null || true
+import json, os, sys
+e = os.environ
+lines = lambda k: [x for x in e[k].splitlines() if x]
+dur = int(e["DURATION"]) if e.get("DURATION", "").isdigit() else None
+rec = {
+    "at": e["AT"],
+    "anchor": e["ANCHOR"],
+    "status": e["STATUS"],
+    "gates": e.get("GATES", "none"),
+    "risk": e.get("RISK", "normal"),
+    "duration_sec": dur,
+    "kind": e.get("KIND") or None,
+    "branches": lines("BRANCHES"),
+    "prs": lines("PRS"),
+}
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+PY
 
 # Состояние тоже закрываем: иначе свод показывал бы «работает» с прошлой
 # отметки рядом с готовым маркером.
@@ -222,6 +363,7 @@ if [ "$status" = "done" ] && [ -x "$here/merge-trace" ]; then
   for t in "${trees[@]}"; do "$here/merge-trace" --sweep "$t" >&2 || true; done
 fi
 
-echo "$word · $anchor"
+echo "$word · $anchor (risk=${risk_level:-normal})"
+[ "${risk_level:-normal}" = "high" ] && echo "  ⚠️ risk=high (задеты пути [risk] в .anchor/gates): сам PR не сливай, нужен апрув оркестратора/человека"
 printf '  %s\n' "${pr_lines[@]}"
 echo "  маркер: ${trees[0]}/.anchor/done.json"

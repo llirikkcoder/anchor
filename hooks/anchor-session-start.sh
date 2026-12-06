@@ -51,6 +51,29 @@ for candidate in "$root/CORE.md" "$root/docs/CORE.md" "$root/.anchor/core.md"; d
   break
 done
 
+# Карта кода (Graphify) — чтобы воркер читал обзор вместо слепого grep
+for gmap in "$here/graphify-out/GRAPH_REPORT.md" "$root/graphify-out/GRAPH_REPORT.md"; do
+  [ -f "$gmap" ] || continue
+  printf '\n🗺️ Карта кода: %s (изучи до grep, чтобы экономить контекст)\n' "$gmap"
+  break
+done
+
+# Фиксируем старт работы в worktree для расчёта duration_sec в worker-done
+if [ -n "$here" ] && [ "$here" != "$root" ] && [ ! -f "$here/.anchor/started_at" ]; then
+  mkdir -p "$here/.anchor" 2>/dev/null
+  date +%s > "$here/.anchor/started_at" 2>/dev/null
+  ex_file="$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/info/exclude"
+  if [ -n "$ex_file" ] && [ -d "$(dirname "$ex_file")" ]; then
+    grep -qxF '/.anchor/started_at' "$ex_file" 2>/dev/null || echo '/.anchor/started_at' >> "$ex_file" 2>/dev/null
+  fi
+fi
+
+# Память тупиков (DEAD ENDS) — чтобы после компакции/рестарта не повторять провальные попытки
+if [ -n "$here" ] && [ -s "$here/.anchor/dead-ends.md" ]; then
+  printf '\n🚫 Тупики прошлых попыток (не повторять):\n'
+  tail -n 15 "$here/.anchor/dead-ends.md"
+fi
+
 command -v bd >/dev/null 2>&1 || exit 0
 
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || exit 0
