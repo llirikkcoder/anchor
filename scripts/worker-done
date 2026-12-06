@@ -138,7 +138,7 @@ if [ "$status" = "done" ]; then
     for t in "${trees[@]}"; do
       [ -f "$t/.anchor/gates" ] || continue
       gates_status="passed"
-      HEAVY_BIN="$heavy_bin" python3 - "$t" "$t/.anchor/gates" <<'PY' || die "$t: префлайт-гейты (.anchor/gates) не прошли — исправь или передай --not-done"
+      HEAVY_BIN="$heavy_bin" BASE_REF="origin/$base" python3 - "$t" "$t/.anchor/gates" <<'PY' || die "$t: префлайт-гейты (.anchor/gates) не прошли — исправь или передай --not-done"
 import configparser, os, re, subprocess, sys
 
 tree, gates_path = sys.argv[1], sys.argv[2]
@@ -159,6 +159,12 @@ if cp.has_section("env"):
 heavy = os.environ.get("HEAVY_BIN", "")
 use_heavy = bool(heavy and os.path.isfile(heavy) and os.access(heavy, os.X_OK))
 
+def changed_files():
+    base_ref = os.environ.get("BASE_REF", "origin/main")
+    r = subprocess.run(["git", "-C", tree, "diff", "--name-only", f"{base_ref}...HEAD"],
+                       capture_output=True, text=True)
+    return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+
 for key, cmd in cp["gates"].items():
     if key == "base" or key.endswith(".failures") or not cmd:
         continue
@@ -169,15 +175,23 @@ for key, cmd in cp["gates"].items():
     if r.returncode == 0:
         continue
     out = (r.stdout or "") + "\n" + (r.stderr or "")
+    saw_lines = []
     if fail_re_s:
         fail_re = re.compile(fail_re_s)
         bad = [line for line in out.splitlines() if fail_re.search(line) and not any(k.search(line) for k in known)]
         if not bad:
             print(f"worker-done: gate [{key}] — только известные падения", flush=True)
             continue
-        print("\n".join(bad[:15]), file=sys.stderr)
+        saw_lines = bad[:15]
     else:
-        print(out[-1200:], file=sys.stderr)
+        saw_lines = [ln for ln in out.splitlines() if ln.strip()][-15:]
+    fence = changed_files()
+    print(
+        f"\nEXPECTED: gate [{key}] exit 0 ({cmd})\n"
+        f"SAW:\n" + "\n".join(f"  {ln}" for ln in saw_lines) + "\n"
+        f"FENCE (изменённые файлы): {', '.join(fence[:10]) or 'нет'}\n",
+        file=sys.stderr,
+    )
     sys.exit(1)
 PY
     done
@@ -267,8 +281,33 @@ for t in "${trees[@]}"; do
       duration_sec=$((now_epoch - started_ep))
     fi
   fi
+  risk_level=$(BASE_REF="origin/$base" python3 - "$t" <<'PY'
+import configparser, fnmatch, os, subprocess, sys
+tree = sys.argv[1]
+base_ref = os.environ.get("BASE_REF", "origin/main")
+r = subprocess.run(["git", "-C", tree, "diff", "--name-only", f"{base_ref}...HEAD"], capture_output=True, text=True)
+files = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+gates_p = os.path.join(tree, ".anchor", "gates")
+patterns = []
+if os.path.isfile(gates_p):
+    cp = configparser.ConfigParser(allow_no_value=True, delimiters=("=",), interpolation=None, inline_comment_prefixes=("#",))
+    cp.optionxform = str
+    try:
+        cp.read(gates_p)
+        if cp.has_section("risk"):
+            patterns = [k.strip() for k in cp["risk"].keys() if k.strip()]
+    except Exception:
+        pass
+if patterns and any(f.startswith(p) or fnmatch.fnmatch(f, p) for f in files for p in patterns):
+    print("high")
+elif files and all(f.endswith(".md") or f.startswith("docs/") for f in files):
+    print("low")
+else:
+    print("normal")
+PY
+  )
   ANCHOR="$anchor" STATUS="$status" SUMMARY="$summary" AT="$at" \
-  GATES="$gates_status" DURATION="$duration_sec" \
+  GATES="$gates_status" DURATION="$duration_sec" RISK="${risk_level:-normal}" \
   BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
   python3 - "$t/.anchor/done.json" <<'PY'
 import json, os, sys
@@ -279,6 +318,7 @@ payload = {
     "anchor": e["ANCHOR"], "status": e["STATUS"], "summary": e["SUMMARY"],
     "branches": lines("BRANCHES"), "prs": lines("PRS"), "at": e["AT"],
     "gates": e.get("GATES", "none"),
+    "risk": e.get("RISK", "normal"),
     "duration_sec": dur,
     "agent_pane": e.get("HERDR_PANE_ID", ""),
     # Кому сдаётся работа: оркестратор или воркер-родитель (anchor-status --mine).
@@ -290,7 +330,7 @@ done
 
 # Одна запись на запуск темы в общий журнал телеметрии (~/.anchor/metrics.jsonl)
 ANCHOR="$anchor" STATUS="$status" AT="$at" GATES="$gates_status" \
-DURATION="$duration_sec" KIND="${ANCHOR_KIND:-}" \
+DURATION="$duration_sec" KIND="${ANCHOR_KIND:-}" RISK="${risk_level:-normal}" \
 BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
 python3 - "$metrics_file" <<'PY' 2>/dev/null || true
 import json, os, sys
@@ -302,6 +342,7 @@ rec = {
     "anchor": e["ANCHOR"],
     "status": e["STATUS"],
     "gates": e.get("GATES", "none"),
+    "risk": e.get("RISK", "normal"),
     "duration_sec": dur,
     "kind": e.get("KIND") or None,
     "branches": lines("BRANCHES"),
@@ -316,6 +357,7 @@ PY
 here=$(dirname "$0")
 [ -x "$here/worker-state" ] && (cd "${trees[0]}" && "$here/worker-state" "done" "$word" >/dev/null)
 
-echo "$word · $anchor"
+echo "$word · $anchor (risk=${risk_level:-normal})"
+[ "${risk_level:-normal}" = "high" ] && echo "  ⚠️ risk=high (задеты пути [risk] в .anchor/gates): сам PR не сливай, нужен апрув оркестратора/человека"
 printf '  %s\n' "${pr_lines[@]}"
 echo "  маркер: ${trees[0]}/.anchor/done.json"

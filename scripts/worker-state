@@ -14,7 +14,8 @@ worker-state — воркер сам говорит, в каком он сост
   worker-state working "<что делаю>"
   worker-state waiting "<чего жду: фоновая сборка, лимит, ответ человека>"
   worker-state stuck   "<обо что упёрся>"
-→ .anchor/state.json: state, reason, at, branch.
+  worker-state --dead-end "<подход → почему не сработал>"
+→ .anchor/state.json (и .anchor/dead-ends.md — память тупиков между компакциями).
 
 Оркестратор:
   worker-state --show [дерево…]     свод по деревьям; без аргументов — по всем
@@ -81,7 +82,7 @@ def write_state(state: str, reason: str) -> None:
     os.makedirs(os.path.dirname(ex), exist_ok=True)
     have = open(ex).read().split("\n") if os.path.exists(ex) else []
     with open(ex, "a") as f:
-        for pat in ("/.anchor/done.json", "/.anchor/state.json"):
+        for pat in ("/.anchor/done.json", "/.anchor/state.json", "/.anchor/dead-ends.md"):
             if pat not in have:
                 f.write(pat + "\n")
     rec = {
@@ -158,6 +159,24 @@ def show(trees: list) -> None:
         print(f"{word:<9} {name:<14} {t}\n          {detail}")
 
 
+def write_dead_end(note: str) -> None:
+    tree = git(".", "rev-parse", "--show-toplevel")
+    if not tree:
+        sys.exit("worker-state: не в git-дереве")
+    os.makedirs(os.path.join(tree, ".anchor"), exist_ok=True)
+    ex = os.path.join(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "exclude")
+    os.makedirs(os.path.dirname(ex), exist_ok=True)
+    have = open(ex).read().split("\n") if os.path.exists(ex) else []
+    if "/.anchor/dead-ends.md" not in have:
+        with open(ex, "a") as f:
+            f.write("/.anchor/dead-ends.md\n")
+    ts = now().strftime("%Y-%m-%d %H:%M UTC")
+    path = os.path.join(tree, ".anchor", "dead-ends.md")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"- [{ts}] {note}\n")
+    print(f"dead-end: {note}")
+
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
@@ -165,6 +184,11 @@ def main() -> None:
         return
     if args[0] == "--show":
         show(args[1:])
+        return
+    if args[0] == "--dead-end":
+        if len(args) != 2 or not args[1].strip():
+            sys.exit('worker-state: нужно --dead-end "<подход → причина>"')
+        write_dead_end(args[1].strip())
         return
     if args[0] not in STATES or len(args) != 2 or not args[1].strip():
         sys.exit(f"worker-state: нужно {'|'.join(STATES[:3])} \"<причина>\"")
