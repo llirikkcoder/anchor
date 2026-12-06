@@ -357,6 +357,12 @@ PY
 here=$(dirname "$0")
 [ -x "$here/worker-state" ] && (cd "${trees[0]}" && "$here/worker-state" "done" "$word" >/dev/null)
 
+# След слияния: если PR уже слит (воркер слил сам до сдачи), якорь получает
+# «PR #N слит …, осталось: …». Открытый PR — тишина; повтор — тоже (см. merge-trace).
+if [ "$status" = "done" ] && [ -x "$here/merge-trace" ]; then
+  for t in "${trees[@]}"; do "$here/merge-trace" --sweep "$t" >&2 || true; done
+fi
+
 echo "$word · $anchor (risk=${risk_level:-normal})"
 [ "${risk_level:-normal}" = "high" ] && echo "  ⚠️ risk=high (задеты пути [risk] в .anchor/gates): сам PR не сливай, нужен апрув оркестратора/человека"
 printf '  %s\n' "${pr_lines[@]}"
