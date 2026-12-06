@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# worker-done — воркер говорит «готово»: ветка запушена, PR есть, итог в якоре,
+# worker-done — воркер говорит «готово»: ветка запушена, итог в якоре,
 # маркер в дереве. Аналог `gt done` из Gas Town, поверх herdr.
 #
 # ЗАЧЕМ. Оркестратор узнавал о конце работы по статусу herdr, а статус врёт в
@@ -22,6 +22,8 @@
 # --anchor <id> (по умолчанию — из имени ветки, как у хука старта),
 # --base <ветка> (по умолчанию main),
 # --skip-gates (не гонять .anchor/gates перед push, если уже проверено).
+# GitHub (хост origin — github.com): открыть PR, как обычно.
+# Другой хост (GitLab): только push, без gh и MR; сливает оркестратор.
 #
 # Маркер — .anchor/done.json в каждом дереве темы: якорь, ветки, PR, итог,
 # «сделано/не сделано», время. Файл не версионируется: строка в
@@ -89,7 +91,21 @@ done
 # owner/name по origin: без сети и без вопроса к gh, какой репозиторий «текущий».
 slug_of() {
   git -C "$1" config --get remote.origin.url 2>/dev/null \
-    | sed -E 's#^(git@[^:]+:|https?://[^/]+/)##; s#\.git$##'
+    | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*://[^/]+/|[^/@:]+@[^:]+:)##; s#\.git$##'
+}
+
+is_github() {
+  python3 - "$(git -C "$1" config --get remote.origin.url)" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+url = sys.argv[1]
+if "://" in url:
+    host = urlsplit(url).hostname or ""
+else:
+    m = re.match(r"(?:[^/@:]+@)?([^/:]+):", url)
+    host = m.group(1) if m else ""
+sys.exit(0 if host.lower() == "github.com" else 1)
+PY
 }
 
 # --- Проверки до любых действий -----------------------------------------------
@@ -220,6 +236,11 @@ for t in "${trees[@]}"; do
   esac
   git -C "$t" push -q -u origin "HEAD:refs/heads/$rb" || die "$t: push $rb не прошёл"
 
+  if ! is_github "$t"; then
+    echo "worker-done: $slug: ветка $rb запушена; MR не открываем, сливает оркестратор" >&2
+    continue
+  fi
+
   pr=
   for p in "${prs[@]+"${prs[@]}"}"; do
     case "$p" in
@@ -258,7 +279,7 @@ done
 # Якорь — канал передачи, а не прокрутка панели: она обрезается и не
 # переживает сессию.
 word=$([ "$status" = "done" ] && echo "СДЕЛАНО" || echo "НЕ СДЕЛАНО")
-note=$(printf '%s: %s\nВетки: %s\nPR: %s' "$word" "$summary" "${branches[*]}" "${pr_lines[*]}")
+note=$(printf '%s: %s\nВетки: %s\nPR: %s' "$word" "$summary" "${branches[*]}" "${pr_lines[*]-}")
 bd comments add "$anchor" "$note" >/dev/null || die "итог в якорь $anchor не записался"
 
 # --- Маркер и телеметрия --------------------------------------------------------
@@ -308,7 +329,8 @@ PY
   )
   ANCHOR="$anchor" STATUS="$status" SUMMARY="$summary" AT="$at" \
   GATES="$gates_status" DURATION="$duration_sec" RISK="${risk_level:-normal}" \
-  BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
+  LOCAL_HEAD="$(is_github "$t" || git -C "$t" rev-parse HEAD)" LOCAL_BASE="$base" \
+  BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]-}")" \
   python3 - "$t/.anchor/done.json" <<'PY'
 import json, os, sys
 e = os.environ
@@ -324,6 +346,9 @@ payload = {
     # Кому сдаётся работа: оркестратор или воркер-родитель (anchor-status --mine).
     "orchestrator": e.get("ANCHOR_PARENT", ""),
 }
+if e.get("LOCAL_HEAD"):
+    payload["local_heads"] = [e["LOCAL_HEAD"]]
+    payload["base"] = os.environ.get("LOCAL_BASE", "main")
 json.dump(payload, open(sys.argv[1], "w"), ensure_ascii=False, indent=2)
 PY
 done
@@ -331,7 +356,7 @@ done
 # Одна запись на запуск темы в общий журнал телеметрии (~/.anchor/metrics.jsonl)
 ANCHOR="$anchor" STATUS="$status" AT="$at" GATES="$gates_status" \
 DURATION="$duration_sec" KIND="${ANCHOR_KIND:-}" RISK="${risk_level:-normal}" \
-BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]}")" \
+BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]-}")" \
 python3 - "$metrics_file" <<'PY' 2>/dev/null || true
 import json, os, sys
 e = os.environ
@@ -365,5 +390,5 @@ fi
 
 echo "$word · $anchor (risk=${risk_level:-normal})"
 [ "${risk_level:-normal}" = "high" ] && echo "  ⚠️ risk=high (задеты пути [risk] в .anchor/gates): сам PR не сливай, нужен апрув оркестратора/человека"
-printf '  %s\n' "${pr_lines[@]}"
+printf '  %s\n' "${pr_lines[@]-}"
 echo "  маркер: ${trees[0]}/.anchor/done.json"

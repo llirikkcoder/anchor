@@ -10,8 +10,13 @@ aio-7lx0 деплой onreza не подхватил main. Закрывает т
 
   merge-trace <якорь> <PR> [--repo <owner/name>] [--dry-run]
       <PR> — номер, URL или owner/name#N. Не слит — ничего не пишет (код 0).
+  merge-trace <якорь> --local <дерево> <SHA-головы> [--base main] [--dry-run]
+      GitLab/локальное слияние без MR. Fetch origin/<base>, затем найти первый
+      merge-коммит на первой родительской линии, который внёс эту голову.
+      Нужен merge --no-ff; fast-forward/squash и ещё не запушенный merge не
+      дают следа. SHA — сданная голова, а не подвижное имя ветки.
   merge-trace --sweep <дерево>… [--dry-run]
-      по маркерам .anchor/done.json: якорь и PR из каждого. Для обхода
+      по маркерам .anchor/done.json: якорь, PR или local_heads из каждого. Для обхода
       оркестратора (anchor-status --mark).
 
 ГДЕ СТАВИТСЯ — ВЫБОР (запись в DECISIONS.md, «След слияния»). Слить PR темы
@@ -35,6 +40,7 @@ aio-7lx0 деплой onreza не подхватил main. Закрывает т
 worker-done): от слов «осталось/остаётся/не проверено/ждёт/нужно ещё» до конца
 итога. Не названо — так и пишется: хвост не назван, проверь перед закрытием.
 """
+import argparse
 import datetime
 import json
 import os
@@ -97,6 +103,12 @@ def trace(anchor, ref, repo, dry):
     if pr.get("state") != "MERGED":
         print(f"{anchor} {slug}#{n}: {pr.get('state')}, не слит — следа нет")
         return
+    sha = ((pr.get("mergeCommit") or {}).get("oid") or "?")[:7]
+    day = (pr.get("mergedAt") or "")[:10] or datetime.date.today().isoformat()
+    record(anchor, f"{slug}#{n}", f"PR #{n}", sha, day, dry)
+
+
+def record(anchor, identity, description, sha, day, dry):
     raw = run("bd", "show", anchor, "--json")
     try:
         d = json.loads(raw)
@@ -111,13 +123,11 @@ def trace(anchor, ref, repo, dry):
         comments = json.loads(run("bd", "comments", anchor, "--json") or "[]")
     except ValueError:
         comments = []
-    key = f"[merge-trace {slug}#{n}]"
+    key = f"[merge-trace {identity}]"
     if any(key in c.get("text", "") for c in comments):
-        print(f"{anchor} {slug}#{n}: след уже есть — пропуск")
+        print(f"{anchor} {identity}: след уже есть — пропуск")
         return
-    sha = ((pr.get("mergeCommit") or {}).get("oid") or "?")[:7]
-    day = (pr.get("mergedAt") or "")[:10] or datetime.date.today().isoformat()
-    note = f"PR #{n} слит {sha} {day}, осталось: {tail_of(comments)}. Задача не закрыта: слияние ≠ готово. {key}"
+    note = f"{description} слит {sha} {day}, осталось: {tail_of(comments)}. Задача не закрыта: слияние ≠ готово. {key}"
     if dry:
         print(f"[сухой прогон] {anchor} ← комментарий: {note}")
         print(f"[сухой прогон] {anchor} ← метка {LABEL}")
@@ -127,34 +137,64 @@ def trace(anchor, ref, repo, dry):
         sys.exit(f"merge-trace: комментарий в {anchor} не записался: {r.stderr.strip()[:200]}")
     if LABEL not in (d.get("labels") or []):
         subprocess.run(["bd", "label", "add", anchor, LABEL], capture_output=True, text=True)
-    print(f"{anchor} {slug}#{n}: след слияния записан")
+    print(f"{anchor} {identity}: след слияния записан")
+
+
+def trace_local(anchor, tree, head, base, dry):
+    def git(*args):
+        return run("git", "-C", tree, *args, check=True)
+
+    def ancestor(older, newer):
+        r = subprocess.run(["git", "-C", tree, "merge-base", "--is-ancestor", older, newer],
+                           capture_output=True, text=True)
+        if r.returncode not in (0, 1):
+            sys.exit(f"merge-trace: проверка предка не прошла: {r.stderr.strip()[:200]}")
+        return r.returncode == 0
+
+    head = git("rev-parse", "--verify", "--end-of-options", f"{head}^{{commit}}")
+    git("check-ref-format", f"refs/heads/{base}")
+    ref = f"refs/remotes/origin/{base}"
+    git("fetch", "--quiet", "origin", f"+refs/heads/{base}:{ref}")
+    if ancestor(head, ref):
+        for merge in git("rev-list", "--first-parent", "--merges", "--reverse", f"{head}..{ref}").splitlines():
+            parents = git("show", "-s", "--format=%P", merge).split()
+            if not ancestor(head, parents[0]) and any(ancestor(head, p) for p in parents[1:]):
+                day = git("show", "-s", "--format=%cs", merge)
+                record(anchor, f"git {merge}:{head}", f"Коммит {head[:7]} в origin/{base}",
+                       merge[:7], day, dry)
+                return
+    print(f"{anchor} {head[:7]}: merge-коммита в origin/{base} нет — следа нет")
 
 
 def main():
-    a = sys.argv[1:]
-    if not a or a[0] in ("-h", "--help"):
-        print(__doc__.strip())
-        sys.exit(0 if a else 2)
-    dry = "--dry-run" in a
-    a = [x for x in a if x != "--dry-run"]
-    repo = None
-    if "--repo" in a:
-        i = a.index("--repo")
-        repo = a[i + 1]
-        del a[i:i + 2]
-    if a[0] == "--sweep":
-        for tree in a[1:]:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("anchor", nargs="?")
+    parser.add_argument("pr", nargs="?")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local", nargs=2, metavar=("TREE", "HEAD_SHA"))
+    mode.add_argument("--sweep", nargs="+", metavar="TREE")
+    parser.add_argument("--base", default="main")
+    parser.add_argument("--repo")
+    parser.add_argument("--dry-run", action="store_true")
+    a = parser.parse_args()
+    if a.sweep:
+        for tree in a.sweep:
             try:
                 m = json.load(open(os.path.join(tree, ".anchor", "done.json")))
             except (OSError, ValueError):
                 continue
             for pr in m.get("prs", []):
                 if "/pull/" in pr:
-                    trace(m.get("anchor", ""), pr, None, dry)
+                    trace(m.get("anchor", ""), pr, None, a.dry_run)
+            for head in m.get("local_heads", []):
+                trace_local(m.get("anchor", ""), tree, head, m.get("base", "main"), a.dry_run)
         return
-    if len(a) != 2:
-        sys.exit("merge-trace: нужны <якорь> <PR>")
-    trace(a[0], a[1], repo, dry)
+    if not a.anchor or (not a.local and not a.pr) or (a.local and a.pr):
+        parser.error("нужны <якорь> <PR> или <якорь> --local <дерево> <SHA-головы>")
+    if a.local:
+        trace_local(a.anchor, *a.local, a.base, a.dry_run)
+    else:
+        trace(a.anchor, a.pr, a.repo, a.dry_run)
 
 
 if __name__ == "__main__":

@@ -36,8 +36,8 @@
 | `/anchor-done` | `commands/anchor-done.md` | Свести в main, убрать worktree, ветку и вкладку, закрыть якорь |
 | Скилл `anchor` | `skills/anchor/SKILL.md` | Как работать по схеме, включая работу с dispatch и соседними сессиями |
 | Очередь тяжёлых команд | `scripts/heavy` | `heavy <команда>`: тесты и сборка воркеров по очереди, не больше `HEAVY_SLOTS` разом (по умолчанию 1) |
-| Сигнал готовности | `scripts/worker-done` | Воркер сдаёт тему: префлайт-гейты (`.anchor/gates`, отключается `--skip-gates`; при падении — разбор EXPECTED / SAW / FENCE), push, PR, итог в якорь, маркер `.anchor/done.json`, класс риска (`low` — только документы, `high` — задеты пути `[risk]` из `.anchor/gates`: такой PR воркер сам не сливает), след слияния, телеметрия в `~/.anchor/metrics.jsonl`; оркестратор ждёт маркер (`--wait`), а не статус herdr |
-| След слияния | `scripts/merge-trace` | Пишет на якорь «PR #N слит <sha> <дата>, осталось: <хвост>» и метку `pr-merged`, задачу не закрывает; идемпотентно. Зовут `worker-done`, `anchor-merge` и обход `anchor-status --mark` |
+| Сигнал готовности | `scripts/worker-done` | Воркер сдаёт тему: префлайт-гейты (`.anchor/gates`, отключается `--skip-gates`; при падении — разбор EXPECTED / SAW / FENCE), push, PR на GitHub (на другом хосте, включая GitLab, без `gh` и MR), итог в якорь, маркер `.anchor/done.json`, класс риска (`low` — только документы, `high` — задеты пути `[risk]` из `.anchor/gates`: такой PR воркер сам не сливает), след слияния, телеметрия в `~/.anchor/metrics.jsonl`; оркестратор ждёт маркер (`--wait`), а не статус herdr |
+| След слияния | `scripts/merge-trace` | Пишет на якорь «PR #N слит <sha> <дата>, осталось: <хвост>» и метку `pr-merged`, задачу не закрывает; идемпотентно. Без PR: `merge-trace <якорь> --local <дерево> <SHA-головы>` по merge-коммиту в `origin/main`; `--sweep` читает и GitLab-маркеры. Зовут `worker-done`, `anchor-merge` и обход `anchor-status --mark` |
 | Телеметрия запусков | `scripts/anchor-metrics` | Сводка по запускам воркеров из `~/.anchor/metrics.jsonl`: доля `done`/`not_done`, гейты, длительность (`--last`, `--anchor`, `--json`) |
 | Петля оптимизации | `scripts/anchor-eval-loop` | Цикл в духе `autoresearch`: замер `--metric-cmd` → шаг `--step-cmd` → коммит при улучшении или откат (`--iters`, `--lower`/`--higher`); ранняя остановка, если один и тот же неуспешный результат повторился `--repeat-limit` раз подряд (по умолчанию 2, `0` — выкл.); подходит и под `promptfoo` evals |
 | Конец цикла обхода | `scripts/anchor-loop-done` | Можно ли снять цикл обхода оркестратора: код 0 — нет деревьев тем и панелей в них (постоянные роли — `ANCHOR_KEEP`); иначе печатает, что осталось |
@@ -68,8 +68,9 @@
 - **herdr** — менеджер вкладок и worktree. Без него хук просто не переименует
   вкладку: остальное работает.
 - **git worktree** — изоляция тем.
-- **python3** и **gh** — только для сдачи и слияния тем (`worker-done`,
-  `worker-state`, `anchor-queue`, `anchor-merge`); хуку не нужны.
+- **python3** — для скриптов сдачи и слияния тем; **gh** — для операций с
+  GitHub PR. В GitLab-режиме `worker-done` и `merge-trace --local` обходятся
+  без `gh`.
 - Имя ветки должно содержать id якоря: `feature/aio-ppku-jobs-queue` → `aio-ppku`.
   Если имена ветвей диктует трекер компании, хватит кода в заголовке якоря:
   ветка `TKT-2103-search-filters` найдёт якорь «TKT-2103: …». Несколько кодов
