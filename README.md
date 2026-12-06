@@ -1,6 +1,9 @@
 # anchor
 
-Плагин Claude Code: **одна тема — одна вкладка, один worktree, один якорь**.
+Методология и набор скриптов для параллельной работы агентов: **одна тема — одна
+вкладка, один worktree, один якорь**. Не привязан к одному агенту: воркеры
+работают на Claude Code, Codex и agy (Antigravity CLI), для Claude Code есть
+готовый плагин.
 
 Параллельные сессии перестают драться за файлы, а состояние перестаёт жить в
 контексте сессии. Тема крепится к якорю в [beads](https://github.com/steveyegge/beads)
@@ -45,6 +48,18 @@
 | Выкачено пакетом | `scripts/anchor-deployed` | `anchor-deployed <старый тег> <новый тег>`: коды задач из коммитов между тегами — после выкатки одним списком в проверку |
 | Вложить голову под оркестратора | `scripts/heads-nest` | `heads-nest <имя> <pane_id>`: показать агента вне репозитория (продавец, клиентский бот) вложенным под воркспейсом оркестратора; необязательно |
 
+## С какими агентами
+
+| Агент | Как подключается |
+|---|---|
+| Claude Code | Плагин: хук старта сессии, команды `/anchor` и `/anchor-done`, скилл `anchor`; ограда воркера — хук `worker-guard` |
+| Codex | `anchor-queue` с `kind: codex`: роль в `AGENTS.override.md`, запуск из `~/.anchor/codex/<имя>.sh`, ограда тем же `worker-guard` (понимает патчи Codex; проверено на codex-cli 0.171) |
+| agy (Antigravity CLI) | `anchor-queue` с `kind: agy`: роль в `GEMINI.md`, ограда в `.agents/hooks.json` через `scripts/agy-hook` (проверено на agy 1.5.16) |
+
+Скрипты в `scripts/` — обычные утилиты командной строки: их вызывает любой
+агент-оркестратор или человек из терминала. От Claude Code зависят только хук
+старта сессии, команды и скилл.
+
 ## Чего он требует
 
 - **beads** (`bd`) — трекер, где живут якоря. База лежит в основном дереве
@@ -66,6 +81,8 @@
 
 ## Установка
 
+Claude Code — как плагин:
+
 ```
 /plugin marketplace add llirikkcoder/anchor
 /plugin install anchor@anchor
@@ -77,6 +94,9 @@
 /plugin marketplace update anchor
 /plugin update anchor@anchor
 ```
+
+Другие агенты — клон репозитория и `scripts/` в `PATH`; роли и ограду
+воркерам на Codex и agy ставит `anchor-queue` при запуске темы.
 
 ## Развитие методологии
 

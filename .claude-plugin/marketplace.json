@@ -7,7 +7,7 @@
     {
       "name": "anchor",
       "source": "./",
-      "description": "Одна тема — одна вкладка herdr, один git worktree, один якорь в beads"
+      "description": "Одна тема — одна вкладка herdr, один git worktree, один якорь в beads; воркеры на Claude Code, Codex и agy"
     }
   ]
 }
