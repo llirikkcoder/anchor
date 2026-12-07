@@ -228,6 +228,12 @@ if [ -z "$anchor" ]; then
     printf '   Не --cwd, не worktree create, не workspace create.\n'
     printf '   Работу соседу отдают тоже через herdr — тогда её видно в списке:\n'
     printf '     herdr agent list · herdr agent prompt <id> "…"\n'
+    # Открытые запросы воркеров на нового воркера: хук срабатывает и после
+    # сжатия контекста, поэтому запрос не теряется вместе с чатом.
+    reqs=$("$(dirname "$0")/../scripts/anchor-requests" list --brief 2>/dev/null)
+    if [ -n "$reqs" ]; then
+      printf '\n📨 Запросы воркеров ждут решения (anchor-requests accept|reject <id>):\n%s\n' "$reqs"
+    fi
   fi
   exit 0
 fi
@@ -273,7 +279,14 @@ if [ "${HERDR_ENV:-}" = "1" ] && [ -n "${HERDR_PANE_ID:-}" ] \
   tab=$(herdr pane get "$HERDR_PANE_ID" 2>/dev/null | python3 -c 'import json,sys
 try: print(json.load(sys.stdin)["result"]["pane"].get("tab_id",""))
 except Exception: pass' 2>/dev/null)
-  [ -n "$tab" ] && herdr tab rename "$tab" "$title" >/dev/null 2>&1
+  # Воркера из очереди назвала сама очередь — «<тикет> <pane_id> <суть>»; хук
+  # этого имени не перетирает заголовком якоря (ни на compact, ни на resume).
+  if [ -s "$here/.anchor/tab-title" ]; then
+    tab_title=$(head -n 1 "$here/.anchor/tab-title")
+  else
+    tab_title=$title
+  fi
+  [ -n "$tab" ] && herdr tab rename "$tab" "$tab_title" >/dev/null 2>&1
 fi
 
 # Что сессия должна знать, не спрашивая: чем занят этот якорь и что в нём открыто.

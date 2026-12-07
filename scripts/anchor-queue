@@ -31,7 +31,10 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
 
 Описание темы (JSON, пример — templates/topic.example.json):
   anchor   id якоря                                   обязательно
-  label    подпись вкладки                            по умолчанию — anchor
+  label    суть темы для подписи вкладки              по умолчанию — anchor
+           (вкладка и пространство зовутся «<тикет> <pane_id> <суть до 4 слов>»,
+           например «AS-2856 w8Q:p1 сверка процесса»: pane_id известен только
+           после открытия панели, поэтому имя ставится переименованием)
   name     имя агента                                 по умолчанию w-<anchor>
   trees    [{repo, branch, path, base}] — первое дерево рабочее (в нём агент),
            остальные идут в additionalDirectories     обязательно
@@ -47,10 +50,11 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
            agy (Antigravity CLI): роль в GEMINI.md, ограда в .agents/hooks.json
            (scripts/agy-hook), запуск из ~/.anchor/agy/<имя>.sh; модель — agy_model
            или ANCHOR_AGY_MODEL, глубина — agy_effort или ANCHOR_AGY_EFFORT
-  orchestrator           имя оркестратора в herdr (по умолчанию ANCHOR_ORCHESTRATOR,
-                         иначе имя агента в панели, откуда позвали очередь; агента
-                         без имени очередь не запустит — см. SKILL, «Воркер знает,
-                         кто его оркестратор»)
+  orchestrator           имя или pane_id оркестратора в herdr (по умолчанию
+                         ANCHOR_ORCHESTRATOR, иначе имя агента в панели, откуда позвали
+                         очередь; агента без имени очередь не запустит — см. SKILL,
+                         «Воркер знает, кто его оркестратор»). По нему же выбирается
+                         пространство, под которым встанет воркер.
 """
 
 from anchor_settings import getenv, policy
@@ -160,24 +164,174 @@ def active_workers() -> list:
 
 # --- запуск одной темы ------------------------------------------------------------
 
-def parent_workspace(repo: str) -> str:
+def find_orchestrator(orch: str):
+    """Агент оркестратора по имени или pane_id («w2:p7»: у безымянного агента имя — это pane)."""
+    for a in herdr_json("agent", "list")["agents"]:
+        if orch in (a.get("name"), a.get("pane_id")):
+            return a
+    return None
+
+
+def workspace_info(wid: str):
+    for w in herdr_json("workspace", "list")["workspaces"]:
+        if w.get("workspace_id") == wid:
+            return w
+    return None
+
+
+def parent_workspace(repo: str, orch: str = "") -> str:
     """Пространство оркестратора, под которым вешается тема (правило 1).
 
-    Сначала — то, где сидит оркестратор (`HERDR_WORKSPACE_ID` в его окружении,
-    очередь запускает он). Иначе — пространство основного дерева репозитория.
+    Берётся по ПОЛЮ orchestrator темы: агент с таким именем или pane_id → его
+    workspace_id. Окружение процесса очереди (`HERDR_WORKSPACE_ID`) годится лишь
+    запасом: долгоживущий `run` держит lock, и тему, добавленную другим
+    оркестратором, он запускал из чужого пространства — воркер вставал в `w8Q`
+    вне линии (07.12.2026). Затем — пространство основного дерева репозитория.
     Не нашли — тему не запускаем: отдельное пространство без линии хуже отказа.
     """
+    if orch:
+        a = find_orchestrator(orch)
+        if a and a.get("workspace_id"):
+            return a["workspace_id"]
     wid = os.environ.get("HERDR_WORKSPACE_ID")
     if wid:
         return wid
-    root = os.path.abspath(repo)
+    root = os.path.realpath(repo)
     for w in herdr_json("workspace", "list")["workspaces"]:
-        if (w.get("worktree") or {}).get("checkout_path") == root:
+        if os.path.realpath((w.get("worktree") or {}).get("checkout_path") or "") == root:
             return w["workspace_id"]
     raise Fail(f"нет пространства оркестратора для {root}: правило 1 — тема ставится только под ним")
 
 
-def make_tree(tr: dict, label: str, primary: bool):
+def same_repo(wid: str, repo: str) -> bool:
+    w = workspace_info(wid)
+    root = (w or {}).get("worktree", {}) or {}
+    return bool(root.get("repo_root")) and os.path.realpath(root["repo_root"]) == os.path.realpath(repo)
+
+
+def herdr_socket(method: str, params: dict) -> bool:
+    """Вызов socket API там, где в CLI команды нет (workspace.move_block). Не фатален."""
+    import socket
+    sp = os.environ.get("HERDR_SOCKET_PATH")
+    if not sp:
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(3)
+            c.connect(sp)
+            c.sendall((json.dumps({"id": "q", "method": method, "params": params}) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = c.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+        return "error" not in json.loads(buf or b"{}")
+    except Exception:
+        return False
+
+
+def place_under(orch_ws: str, new_ws: str) -> bool:
+    """Поставить new_ws сразу за блоком оркестратора (его пространство + связанные деревья).
+
+    Для чужого репозитория herdr не даёт связать дерево линией с пространством
+    оркестратора (линия — только внутри репозитория), поэтому воркер остаётся
+    связанным со своим репозиторием, а здесь лишь встаёт рядом в списке.
+    """
+    spaces = herdr_json("workspace", "list")["workspaces"]
+    ids = [w["workspace_id"] for w in spaces]
+    if orch_ws not in ids or new_ws not in ids:
+        return False
+    orch_repo = ((spaces[ids.index(orch_ws)].get("worktree") or {}).get("repo_key"))
+    i = ids.index(orch_ws) + 1
+    while i < len(ids) and ids[i] != new_ws and orch_repo and \
+            (spaces[i].get("worktree") or {}).get("repo_key") == orch_repo:
+        i += 1
+    if i >= len(ids) or ids[i] == new_ws:
+        return True  # уже на месте или блок до конца списка
+    return herdr_socket("workspace.move_block", {"workspace_ids": [new_ws], "before_workspace_id": ids[i]})
+
+
+# --- подпись вкладки ------------------------------------------------------------------
+
+def ticket_of(t: dict) -> str:
+    pattern = re.compile(getenv("ANCHOR_TICKET_RE") or
+                         r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]*-\d+(?![A-Za-z0-9])")
+    for text in (t.get("label"), t["trees"][0].get("branch"), t["name"].upper()):
+        found = pattern.findall(text or "")
+        if found:
+            first = found[0]
+            return first if isinstance(first, str) else first[0]
+    return t["anchor"]
+
+
+def short_of(t: dict, ticket: str) -> str:
+    """Суть темы — до 4 слов из label без тикета и знаков в начале."""
+    text = (t.get("label") or "").replace(ticket, " ", 1)
+    text = re.sub(r"^[\s:—–\-·>]+", "", text)
+    words = [w for w in re.split(r"[\s:—–]+", text) if w.strip("-·>")]
+    if text.strip() == t["anchor"]:
+        return ""
+    return " ".join(words[:4])
+
+
+def tab_title(t: dict, pane: str = "") -> str:
+    ticket = ticket_of(t)
+    return " ".join(x for x in (ticket, pane, short_of(t, ticket)) if x)
+
+
+def label_panel(t: dict, pane: str, tree: str) -> None:
+    """Подпись вкладки и пространства — «<тикет> <pane_id> <суть>». Хук старта сессии
+    ставит заголовок якоря из beads; файл `.anchor/tab-title` велит ему оставить это имя."""
+    title = tab_title(t, pane)
+    d = os.path.join(tree, ".anchor")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "tab-title"), "w") as f:
+        f.write(title + "\n")
+    ex = os.path.join(sh("git", "-C", tree, "rev-parse", "--path-format=absolute",
+                         "--git-common-dir").strip(), "info", "exclude")
+    have = open(ex).read().split("\n") if os.path.exists(ex) else []
+    if "/.anchor/tab-title" not in have:
+        os.makedirs(os.path.dirname(ex), exist_ok=True)
+        with open(ex, "a") as f:
+            f.write("/.anchor/tab-title\n")
+    try:
+        info = herdr_json("pane", "get", pane)["pane"]
+        if info.get("tab_id"):
+            sh("herdr", "tab", "rename", info["tab_id"], title, check=False)
+        ws = info.get("workspace_id") or pane.split(":")[0]
+        sh("herdr", "workspace", "rename", ws, title, check=False)
+    except Fail as e:
+        log(f"подпись {title!r} не поставлена: {e}")
+
+
+def open_under_orchestrator(tr: dict, t: dict, path: str) -> str:
+    """worktree open под пространством оркестратора; для чужого репозитория — рядом.
+
+    `worktree open --workspace <ws>` ищет путь среди деревьев репозитория этого
+    пространства, поэтому для чужого репозитория он отвечает worktree_not_found
+    (так падала очередь с репозиторием anchor под оркестратором HAQ). Там дерево
+    открывается под пространством СВОЕГО репозитория и затем ставится в списке
+    сразу за блоком оркестратора — линии к нему не будет: herdr связывает
+    только деревья одного репозитория.
+    """
+    ows = parent_workspace(tr["repo"], t["orchestrator"])
+    args = ("--path", path, "--label", tab_title(t), "--no-focus", "--trust-repository")
+    if same_repo(ows, tr["repo"]):
+        return herdr_json("worktree", "open", "--workspace", ows, *args)["root_pane"]["pane_id"]
+    src = herdr_json("worktree", "list", "--cwd", tr["repo"], "--trust-repository")["source"]
+    sws = src.get("source_workspace_id")
+    if not sws:
+        raise Fail(f"основное дерево {tr['repo']} не открыто в herdr: открыть пространство репозитория "
+                   f"(herdr workspace create --cwd {tr['repo']}) и поставить тему снова")
+    pane = herdr_json("worktree", "open", "--workspace", sws, *args)["root_pane"]["pane_id"]
+    new_ws = herdr_json("pane", "get", pane)["pane"].get("workspace_id") or pane.split(":")[0]
+    if not place_under(ows, new_ws):
+        log("пространство воркера не передвинуто под оркестратора (socket API) — стоит в конце списка")
+    return pane
+
+
+def make_tree(tr: dict, t: dict, primary: bool):
     """Дерево и (для рабочего) панель. Возвращает pane_id свободной панели."""
     path = os.path.abspath(tr["path"])
     base = tr.get("base", "main")
@@ -203,9 +357,7 @@ def make_tree(tr: dict, label: str, primary: bool):
                                     capture_output=True).returncode == 0
             sh("git", "-C", tr["repo"], "worktree", "add", "-q", path,
                *([tr["branch"]] if exists else ["-b", tr["branch"], f"origin/{base}"]))
-        r = herdr_json("worktree", "open", "--workspace", parent_workspace(tr["repo"]),
-                       "--path", path, "--label", label, "--no-focus", "--trust-repository")
-        return r["root_pane"]["pane_id"]
+        return open_under_orchestrator(tr, t, path)
     # Воркспейс пережил агента (рестарт сервера) — второй панели не делим:
     # два агента в одном дереве — то, от чего спасает каталог на тему.
     panes = herdr_json("pane", "list", "--workspace", ws[0]["workspace_id"])["panes"]
@@ -319,6 +471,9 @@ def write_role(t: dict, tree: str, orch: str) -> None:
             f"  Решения за людей не принимай; миграции и прод — оркестратору.\n"
             f"- Перед действиями прочитай `{HERE}/anchor-settings policy --json`.\n"
             f"  Слияние — по worker_merge, сдача — по review_request_policy; прямые ограничения задачи важнее.\n"
+            f"- Нужна работа вне твоих рамок (чужая тема, другой воркер, нужен ещё воркер) —\n"
+            f"  `{HERE}/anchor-request-worker`, а не проза оркестратору: запрос ложится файлом и\n"
+            f"  виден в его сводке. Сам воркеров не запускай.\n"
             f"- Постановка темы — первое сообщение сессии и `bd show {t['anchor']}`.\n"
             f"- Контекст (Context Mode): если есть `graphify-out/GRAPH_REPORT.md` — читай\n"
             f"  его до `grep`; в больших файлах читай нужные строки, а не весь файл.\n"
@@ -573,6 +728,7 @@ def prompt_text(t: dict, tree: str) -> str:
             f"Состояние отмечай: {HERE}/worker-state working|waiting|stuck \"<причина>\" "
             f"(waiting — когда ждёшь фоновую команду, лимит или ответ; это не застрял).\n"
             f"Тесты и сборку — через {HERE}/heavy.\n"
+            f"Нужна работа вне твоих рамок — {HERE}/anchor-request-worker, а не проза оркестратору.\n"
             f"Перед завершением прочитай {HERE}/anchor-settings policy --json. "
             f"При worker_merge=auto обычную зелёную тему своди после проверки на свежем main; "
             f"при orchestrator передай оркестратору, при ask сначала запроси решение. "
@@ -594,10 +750,11 @@ def start(t: dict) -> str:
         raise Fail(f"агент {t['name']} уже есть")
     tree = os.path.abspath(t["trees"][0]["path"])
     for tr in t["trees"][1:]:
-        make_tree(tr, t["label"], primary=False)
+        make_tree(tr, t, primary=False)
     # Настройки пишем после дерева, но до агента. Для нового дерева это значит:
     # create заводит каталог, и сразу же — файл.
-    pane = make_tree(t["trees"][0], t["label"], primary=True)
+    pane = make_tree(t["trees"][0], t, primary=True)
+    label_panel(t, pane, tree)
     write_settings(t, tree)
     for tr in t["trees"]:
         write_role(t, os.path.abspath(tr["path"]), t["orchestrator"])

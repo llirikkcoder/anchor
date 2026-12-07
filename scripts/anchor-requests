@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""
+anchor-requests — оркестратор разбирает запросы воркеров на нового воркера.
+
+Запросы кладёт `anchor-request-worker` (файлы в ~/.anchor/requests). Открытые
+видны в `anchor-status` и в хуке старта основного дерева — после сжатия
+контекста они не теряются.
+
+  anchor-requests list [--all] [--brief]   открытые (--all — и закрытые)
+  anchor-requests show <id>
+  anchor-requests accept <id> --anchor <id якоря нового воркера> [--label …] [--branch …]
+                              [--path …] [--name …] [--kind claude|codex]
+                      новый воркер: пишет бриф и topic-файл и ставит в anchor-queue
+                      (запускает очередь оркестратор: `anchor-queue run --once`)
+  anchor-requests accept <id> --to <воркер>
+                      задачу получает существующая панель — herdr agent prompt
+  anchor-requests reject <id> --reason "<причина>"
+
+Принять/отклонить можно один раз: закрытый запрос второй раз не закрывается
+(двойной accept не запустит двух воркеров). Запросивший получает ответ сообщением.
+"""
+from anchor_settings import getenv
+from anchor_requests import (close, load, now, one_line, open_requests, all_requests, path_of,
+                             reopen, req_dir, self_name, send)
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def me() -> str:
+    return self_name() or os.environ.get("USER", "?")
+
+
+def cmd_list(a) -> int:
+    rs = all_requests() if a.all else open_requests()
+    if a.brief:
+        for r in rs:
+            print("  " + one_line(r))
+        return 0
+    if not rs:
+        print("открытых запросов нет")
+    for r in rs:
+        print(one_line(r) + ("" if r["status"] == "open" else f"  [{r['status']}]"))
+    return 0
+
+
+def cmd_show(a) -> int:
+    print(json.dumps(load(a.id), ensure_ascii=False, indent=2))
+    return 0
+
+
+def slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
+
+
+def brief(r: dict) -> str:
+    f = r.get("from") or {}
+    return (f"# Задача по запросу воркера {r['id']}\n\n"
+            f"Просит: {f.get('name') or '?'} (якорь {f.get('anchor') or '?'}, ветка {f.get('branch') or '?'}).\n\n"
+            f"## Зачем\n{r['why']}\n\n## Что сделать\n{r['task']}\n\n"
+            f"Закончил — worker-done; вопрос или блок — worker-done --not-done.\n")
+
+
+def accept_new(r: dict, a) -> str:
+    if not a.anchor:
+        sys.exit("anchor-requests: для нового воркера нужен --anchor <id его якоря в beads>")
+    if a.anchor == (r.get("from") or {}).get("anchor"):
+        sys.exit(f"anchor-requests: якорь {a.anchor} — запросившего; заведи свой для нового воркера")
+    repo = os.path.abspath(a.repo or r["repo"])
+    sl = slug(a.anchor)
+    topic = {
+        "anchor": a.anchor,
+        "label": a.label or f"{a.anchor} {r['task'][:40]}",
+        "name": a.name or f"w-{a.anchor.replace('.', '-')}",
+        "kind": a.kind or r.get("kind", "claude"),
+        "orchestrator": me(),
+        "trees": [{"repo": repo, "branch": a.branch or f"feat/{sl}", "path": a.path or f"{repo}-wt/{sl}"}],
+        "prompt_file": os.path.join(req_dir(), r["id"] + ".prompt.md"),
+    }
+    open(topic["prompt_file"], "w").write(brief(r))
+    tp = os.path.join(req_dir(), r["id"] + ".topic.json")
+    json.dump(topic, open(tp, "w"), ensure_ascii=False, indent=2)
+    q = getenv("ANCHOR_QUEUE_BIN") or os.path.join(HERE, "anchor-queue")
+    p = subprocess.run([q, "add", tp], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"anchor-queue add: {(p.stderr or p.stdout).strip()[:300]}")
+    return f"тема {a.anchor}, воркер {topic['name']}, в очереди (запуск: anchor-queue run --once)"
+
+
+def cmd_accept(a) -> int:
+    if bool(a.to) == bool(a.anchor):
+        sys.exit("anchor-requests: нужен ровно один из --anchor (новый воркер) или --to (существующий)")
+    r = close(a.id, "accepted", me(), resolution="forward" if a.to else "new")
+    try:
+        if a.to:
+            ok, err = send(a.to, f"От оркестратора {me()}. Задача по запросу {r['id']} от "
+                                 f"{(r.get('from') or {}).get('name') or '?'}:\n{r['task']}\n\nЗачем: {r['why']}")
+            if not ok:
+                raise RuntimeError(f"herdr agent prompt {a.to}: {err}")
+            what = f"задача отправлена {a.to}"
+        else:
+            what = accept_new(r, a)
+    except Exception as e:
+        reopen(a.id)  # ничего не запущено — запрос снова открыт
+        sys.exit(f"anchor-requests: {e}; запрос {a.id} остался открытым")
+    to = (r.get("from") or {}).get("name") or (r.get("from") or {}).get("pane")
+    if to:
+        send(to, f"ЗАПРОС {r['id']} ПРИНЯТ ({me()}): {what}.")
+    print(f"{r['id']} принят: {what}")
+    return 0
+
+
+def cmd_reject(a) -> int:
+    if not a.reason.strip():
+        sys.exit("anchor-requests: причина отказа обязательна (--reason)")
+    r = close(a.id, "rejected", me(), reason=a.reason.strip())
+    to = (r.get("from") or {}).get("name") or (r.get("from") or {}).get("pane")
+    if to:
+        send(to, f"ЗАПРОС {r['id']} ОТКЛОНЁН ({me()}): {a.reason.strip()}")
+    print(f"{r['id']} отклонён: {a.reason.strip()}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("list")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--brief", action="store_true")
+    s = sub.add_parser("show")
+    s.add_argument("id")
+    s = sub.add_parser("accept")
+    s.add_argument("id")
+    for k in ("anchor", "to", "label", "branch", "path", "name", "kind", "repo"):
+        s.add_argument("--" + k, default="")
+    s = sub.add_parser("reject")
+    s.add_argument("id")
+    s.add_argument("--reason", default="")
+    a = ap.parse_args()
+    try:
+        return {"list": cmd_list, "show": cmd_show, "accept": cmd_accept, "reject": cmd_reject}[a.cmd](a)
+    except ValueError as e:
+        sys.exit(f"anchor-requests: {e}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
