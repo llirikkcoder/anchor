@@ -47,6 +47,8 @@ import sys
 
 BASH_DENY = [
     (r"\banchor-queue\s+run\b", "запуск воркеров из очереди — оркестратор"),
+    # 07.12.2026: запрос воркера пишет воркер, принимает или отклоняет — оркестратор.
+    (r"\banchor-requests\s+(accept|reject)\b", "решение по запросу воркера — оркестратор"),
     (r"\bgh\s+release\s+(create|delete|edit)\b", "релиз — решение человека"),
     (r"\bgh\s+repo\s+(delete|archive|rename|edit)\b", "репозиторий — решение человека"),
     (r"\bgh\s+api\b.*-X\s*(DELETE|PUT|PATCH)", "правка GitHub через API — решение человека"),
