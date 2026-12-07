@@ -49,6 +49,8 @@ anchor-status — одна таблица вместо трёх источник
 Без неё — каталог get-tickets в репозитории (EvaTeam), если он есть;
 нет ни того, ни другого — колонка показывает только код.
 """
+
+from anchor_settings import getenv
 import json
 import os
 import re
@@ -132,7 +134,7 @@ def tree_parent(path, marker):
 
 def my_name(agents):
     """Имя, под которым меня записывают родителем: ANCHOR_ORCHESTRATOR или своя панель."""
-    name = os.environ.get("ANCHOR_ORCHESTRATOR", "")
+    name = getenv("ANCHOR_ORCHESTRATOR", "")
     pane = os.environ.get("HERDR_PANE_ID", "")
     for n, info in agents.items():
         if not name and pane and info.get("pane") == pane:
@@ -142,7 +144,7 @@ def my_name(agents):
 
 def ticket_code(branch, worker):
     """Код тикета: первый в имени ветки, иначе в имени воркера; пусто, если нет."""
-    pattern = re.compile(os.environ.get("ANCHOR_TICKET_RE") or DEFAULT_TICKET_RE)
+    pattern = re.compile(getenv("ANCHOR_TICKET_RE") or DEFAULT_TICKET_RE)
     for text in (branch, worker.upper()):
         found = pattern.findall(text or "")
         if found:
@@ -155,7 +157,7 @@ def ticket_status(code, gt_dir):
     """Состояние тикета в трекере. Пусто, если трекер не подключён или не ответил."""
     if not code:
         return ""
-    cmd = os.environ.get("ANCHOR_TICKET_STATUS_CMD")
+    cmd = getenv("ANCHOR_TICKET_STATUS_CMD")
     if cmd:
         out = run([part.replace("{code}", code) for part in shlex.split(cmd)], timeout=25)
         return out.splitlines()[0].strip() if out else ""

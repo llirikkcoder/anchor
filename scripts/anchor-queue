@@ -52,6 +52,8 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
                          без имени очередь не запустит — см. SKILL, «Воркер знает,
                          кто его оркестратор»)
 """
+
+from anchor_settings import getenv, policy
 import datetime
 import fcntl
 import json
@@ -65,11 +67,11 @@ import time
 import tomllib
 
 HOME = os.path.expanduser("~")
-QDIR = os.environ.get("ANCHOR_QUEUE_DIR", os.path.join(HOME, ".anchor", "queue"))
-MAX = int(os.environ.get("ANCHOR_MAX", "3"))
-POLL = float(os.environ.get("ANCHOR_POLL", "60"))
-PREFIX = os.environ.get("ANCHOR_WORKER_PREFIX", "w-")
-GUARD = os.environ.get("ANCHOR_GUARD", os.path.join(HOME, ".local", "bin", "anchor-worker-guard"))
+QDIR = getenv("ANCHOR_QUEUE_DIR", os.path.join(HOME, ".anchor", "queue"))
+MAX = int(getenv("ANCHOR_MAX", "3"))
+POLL = float(getenv("ANCHOR_POLL", "60"))
+PREFIX = getenv("ANCHOR_WORKER_PREFIX", "w-")
+GUARD = getenv("ANCHOR_GUARD", os.path.join(HOME, ".local", "bin", "anchor-worker-guard"))
 HERE = os.path.dirname(os.path.realpath(__file__))
 PLUGINS_OFF = ["chrome-devtools-mcp@claude-plugins-official", "telegram@claude-plugins-official"]
 
@@ -227,6 +229,8 @@ def worker_env(t: dict) -> dict:
     # находит сданные деревья. Своя переменная, не ANCHOR_ORCHESTRATOR: у воркера,
     # который сам заводит воркеров, та значит «моё имя как оркестратора».
     env["ANCHOR_PARENT"] = t["orchestrator"]
+    # Freeze the configured guard at launch; agy-hook never rereads mutable preference files.
+    env.setdefault("ANCHOR_GUARD", GUARD)
     return env
 
 
@@ -278,7 +282,7 @@ def orchestrator_name(t: dict) -> str:
     оркестратора не было имени в herdr. Человек спросил: «почему твои воркеры
     не знают, что ты оркестратор?»
     """
-    name = t.get("orchestrator") or os.environ.get("ANCHOR_ORCHESTRATOR", "")
+    name = t.get("orchestrator") or getenv("ANCHOR_ORCHESTRATOR", "")
     if not name:
         pane = os.environ.get("HERDR_PANE_ID", "")
         for a in herdr_json("agent", "list")["agents"]:
@@ -312,7 +316,9 @@ def write_role(t: dict, tree: str, orch: str) -> None:
             f"  узнаёт, что ты сделал. Работа без маркера не сдана.\n"
             f"- Вопрос или блок, который не решить самому, — "
             f"`{HERE}/worker-done --not-done \"<вопрос>\"` и стоп.\n"
-            f"  Решения за людей не принимай; слияние, миграции и прод — не твои.\n"
+            f"  Решения за людей не принимай; миграции и прод — оркестратору.\n"
+            f"- Перед действиями прочитай `{HERE}/anchor-settings policy --json`.\n"
+            f"  Слияние — по worker_merge, сдача — по review_request_policy; прямые ограничения задачи важнее.\n"
             f"- Постановка темы — первое сообщение сессии и `bd show {t['anchor']}`.\n"
             f"- Контекст (Context Mode): если есть `graphify-out/GRAPH_REPORT.md` — читай\n"
             f"  его до `grep`; в больших файлах читай нужные строки, а не весь файл.\n"
@@ -326,11 +332,12 @@ def write_role(t: dict, tree: str, orch: str) -> None:
                 f"  (ArtifactData, коллекция questions; поля и запреты — workers.md,\n"
                 f"  «Блокер — в общую таблицу вопросов»). Ответ читай оттуда же.\n")
         tg = os.path.join(os.path.dirname(board), "tg-chat")
-        f.write(
-            f"- Telegram человека для неотвеченных вопросов — {tg}.\n"
-            + ("" if os.path.exists(tg) else
-               "  Файла нет: первым делом спроси у человека его Telegram id (число)\n"
-               f"  и запиши одной строкой в {tg} (workers.md, «Человек отошёл»).\n"))
+        if policy("telegram_escalation"):
+            f.write(
+                f"- Telegram человека для неотвеченных вопросов — {tg}.\n"
+                + ("" if os.path.exists(tg) else
+                   "  Файла нет: спроси у человека его Telegram id (число)\n"
+                   f"  и запиши одной строкой в {tg} (workers.md, «Человек отошёл»).\n"))
     files = ["CLAUDE.local.md"]
     if t["kind"] == "codex":
         agents = os.path.join(tree, "AGENTS.md")
@@ -367,13 +374,13 @@ def claude_args() -> list:
     # Воркеры — на Sonnet (решение человека 15.10.2026): работа воркера узкая и
     # описана задачей, а думает за всю тему оркестратор. Другую модель на один
     # запуск — ANCHOR_WORKER_MODEL (например opus); пусто — модель по умолчанию.
-    model = os.environ.get("ANCHOR_WORKER_MODEL", "sonnet").strip()
+    model = getenv("ANCHOR_WORKER_MODEL", "sonnet").strip()
     # Советник (advisor tool, 16.10.2026): воркер на Sonnet сам зовёт Opus в
     # узловых точках — перед подходом, при застревании, перед «готово». Opus
     # думает за всю тему, но платим за него только в эти моменты. Пара проверена
     # запуском `claude -p --model sonnet --advisor opus`. Выключить —
     # ANCHOR_WORKER_ADVISOR= (пусто), другая модель — ANCHOR_WORKER_ADVISOR=<имя>.
-    advisor = os.environ.get("ANCHOR_WORKER_ADVISOR", "opus").strip()
+    advisor = getenv("ANCHOR_WORKER_ADVISOR", "opus").strip()
     return ["--dangerously-skip-permissions",
             *(["--model", model] if model else []), *(["--advisor", advisor] if advisor else [])]
 
@@ -447,8 +454,8 @@ def codex_args(t: dict, tree: str, pane: str) -> list:
     if os.access(pitfalls, os.X_OK):
         hooks.append(f"{{matcher=\"Bash\",hooks=[{{type=\"command\",command={toml_str(pitfalls)}}}]}}")
     args += ["-c", f"hooks.PreToolUse=[{','.join(hooks)}]"]
-    model = t.get("codex_model") or os.environ.get("ANCHOR_CODEX_MODEL", "").strip()
-    effort = t.get("codex_effort") or os.environ.get("ANCHOR_CODEX_EFFORT", "").strip()
+    model = t.get("codex_model") or getenv("ANCHOR_CODEX_MODEL", "").strip()
+    effort = t.get("codex_effort") or getenv("ANCHOR_CODEX_EFFORT", "").strip()
     if model:
         args += ["-m", model]
     if effort:
@@ -510,8 +517,8 @@ def agy_args(t: dict, tree: str) -> list:
     # MCP agy-воркеру не выключаем ключом: у agy нет ключа «без серверов», а
     # ~/.gemini/config/mcp_config.json пуст (26.11.2026). Появится там сервер
     # с ключами прода — выключать здесь, как у Codex.
-    model = t.get("agy_model") or os.environ.get("ANCHOR_AGY_MODEL", "").strip()
-    effort = t.get("agy_effort") or os.environ.get("ANCHOR_AGY_EFFORT", "").strip()
+    model = t.get("agy_model") or getenv("ANCHOR_AGY_MODEL", "").strip()
+    effort = t.get("agy_effort") or getenv("ANCHOR_AGY_EFFORT", "").strip()
     # Доверие к дереву — ключом --settings на одну сессию: без него agy на
     # старте спрашивает «Do you trust the contents of this project?» и стоит
     # до человека (26.11.2026, первый запуск). Дерево завела сама очередь —
@@ -521,7 +528,7 @@ def agy_args(t: dict, tree: str) -> list:
     # Схема цветов — под тёмные панели herdr. Общая настройка человека —
     # «colorblind-friendly light»: на тёмном фоне основной текст agy выходит
     # чёрным по чёрному (26.11.2026, первый agy-воркер). Пусто — как у человека.
-    scheme = os.environ.get("ANCHOR_AGY_COLOR_SCHEME", "colorblind-friendly dark").strip()
+    scheme = getenv("ANCHOR_AGY_COLOR_SCHEME", "colorblind-friendly dark").strip()
     if scheme:
         session["colorScheme"] = scheme
     return ["--dangerously-skip-permissions", "--settings", json.dumps(session, ensure_ascii=False),
@@ -566,9 +573,11 @@ def prompt_text(t: dict, tree: str) -> str:
             f"Состояние отмечай: {HERE}/worker-state working|waiting|stuck \"<причина>\" "
             f"(waiting — когда ждёшь фоновую команду, лимит или ответ; это не застрял).\n"
             f"Тесты и сборку — через {HERE}/heavy.\n"
-            f"Свой зелёный PR сливаешь сам: влей свежий origin/main (git merge), прогон тестов и сторожей "
-            f"зелёный — тогда gh pr merge. Миграцию применяешь сам: копия базы (sh scripts/db_backup.sh <метка>), "
-            f"сверка текущих ограничений, применение через сессионный порт 5432, проверка после. "
+            f"Перед завершением прочитай {HERE}/anchor-settings policy --json. "
+            f"При worker_merge=auto обычную зелёную тему своди после проверки на свежем main; "
+            f"при orchestrator передай оркестратору, при ask сначала запроси решение. "
+            f"При review_request_policy=never сдавай только ветку, без PR/MR. "
+            f"Прямые ограничения постановки важнее настроек. Миграции — только оркестратор после бэкапа. "
             f"Прод: переменные и vercel — не твои. Деплой можно только сервисам из ~/.anchor/deploy_allow и только слитого: "
             f"после слияния переведи своё серверное дерево на свежий main (git fetch origin && git checkout --detach origin/main), "
             f"затем одной командой railway up <дерево> --path-as-root --service <сервис> --detach; дождись SUCCESS и строки запуска в логах.\n"

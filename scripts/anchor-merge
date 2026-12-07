@@ -61,6 +61,8 @@ result.json в каталоге журналов (ANCHOR_MERGE_LOGS, по умо
 Гейт без <имя>.failures падает на любом ненулевом коде: найти известные
 падения в выводе нечем. Каждая команда идёт через heavy (ANCHOR_HEAVY).
 """
+
+from anchor_settings import getenv
 import configparser
 import datetime
 import fcntl
@@ -74,9 +76,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.path.expanduser("~")
-HEAVY = os.environ.get("ANCHOR_HEAVY", os.path.join(HERE, "heavy"))
-LOCK = os.environ.get("ANCHOR_MERGE_LOCK", os.path.join(HOME, ".anchor", "merge.lock"))
-LOGS = os.environ.get("ANCHOR_MERGE_LOGS", os.path.join(HOME, ".anchor", "merge-logs"))
+HEAVY = getenv("ANCHOR_HEAVY", os.path.join(HERE, "heavy"))
+LOCK = getenv("ANCHOR_MERGE_LOCK", os.path.join(HOME, ".anchor", "merge.lock"))
+LOGS = getenv("ANCHOR_MERGE_LOGS", os.path.join(HOME, ".anchor", "merge-logs"))
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
