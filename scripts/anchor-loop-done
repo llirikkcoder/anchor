@@ -24,6 +24,8 @@ ANCHOR_KEEP — постоянные роли, которые цикл не жд
   anchor-loop-done        печатает, что осталось; код 0 — пусто, 1 — нет
 Ничего не меняет: только читает.
 """
+
+from anchor_settings import getenv
 import json, os, subprocess, sys
 
 
@@ -34,7 +36,7 @@ def sh(*cmd):
         return ""
 
 
-keep = {k.strip() for k in os.environ.get("ANCHOR_KEEP", "").split(",") if k.strip()}
+keep = {k.strip() for k in getenv("ANCHOR_KEEP", "").split(",") if k.strip()}
 
 trees, cur = [], {}
 for line in sh("git", "worktree", "list", "--porcelain").splitlines() + [""]:
@@ -64,7 +66,7 @@ for t in linked:
     left.append(f"дерево {t['path']} ({t.get('branch', '?')})"
                 + (f" — панели: {', '.join(panes)}" if panes else " — панели нет, убрать дерево"))
 
-if os.environ.get("ANCHOR_NO_MR") != "1":
+if getenv("ANCHOR_NO_MR") != "1":
     prs = None
     for cmd, fields in ((["gh", "pr", "list", "--state", "open", "--json", "number,title,author"], "gh"),
                         (["glab", "mr", "list", "-F", "json", "-P", "100"], "glab")):

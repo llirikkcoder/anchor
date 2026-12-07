@@ -12,6 +12,8 @@ anchor-metrics — сводка по запускам воркеров из ~/.a
   anchor-metrics --anchor ID    фильтр по якорю (подстрока)
   anchor-metrics --json         вывести сводку в JSON
 """
+
+from anchor_settings import getenv
 import argparse
 import json
 import os
@@ -40,7 +42,7 @@ def main():
     p.add_argument("--json", action="store_true", dest="as_json", help="Вывести JSON")
     args = p.parse_args()
 
-    path = os.environ.get("ANCHOR_METRICS_FILE", os.path.expanduser("~/.anchor/metrics.jsonl"))
+    path = getenv("ANCHOR_METRICS_FILE", os.path.expanduser("~/.anchor/metrics.jsonl"))
     if not os.path.isfile(path):
         print(f"anchor-metrics: нет файла телеметрии ({path})")
         sys.exit(0)

@@ -45,6 +45,8 @@ drift.sh…), а следующая команда читает `$?`. Остал
 """
 from __future__ import annotations
 
+from anchor_settings import getenv
+
 import json
 import os
 import time
@@ -569,7 +571,7 @@ if __name__ == "__main__":
             print(("БЛОК " if f.blocks else "счёт ") + f.kind, "::", f.shape)
         sys.exit(0)
     stdin_text = sys.stdin.read()
-    if os.environ.get("ANCHOR_BASH_PITFALLS", "count") != "block":
+    if getenv("ANCHOR_BASH_PITFALLS", "count") != "block":
         count_only(stdin_text)
         sys.exit(0)
     code, text = run_hook(stdin_text)

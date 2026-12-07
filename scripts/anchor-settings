@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Inspect Anchor settings, or explicitly set connected keys in global/project TOML."""
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import configparser
+import json
+import os
+from pathlib import Path
+
+from anchor_settings import (ROOT, INTERACTIVE, MASK, POLICIES, SENSITIVE, Settings,
+                             SettingsError, _coerce, discover, env_text, getenv, key_of, masked)
+
+
+def read_json(path):
+    try:return json.loads(path.read_text())
+    except (OSError,ValueError):return {}
+
+
+def files_overview(home):
+    base=home/'.anchor';result={}
+    for name in ('topics','queue','prompts','codex','agy'):
+        path=base/name
+        items=[]
+        if path.is_dir() and not path.is_symlink():
+            items=sorted((p for p in path.rglob("*") if p.is_file() and not p.is_symlink()),key=lambda p:p.lstat().st_mtime,reverse=True)
+            if name in ('topics','queue'):items=[p for p in items if p.suffix=='.json']
+        result[name]={'path':str(path),'exists':path.exists(),'count':len(items),
+                      'recent':[MASK if SENSITIVE.search(p.name) else p.relative_to(path).as_posix() for p in items[:5]]}
+    metrics=base/'metrics.jsonl'
+    result['metrics.jsonl']={'path':str(metrics),'exists':metrics.exists(),
+                            'bytes':metrics.stat().st_size if metrics.is_file() and not metrics.is_symlink() else None}
+    allow=base/'deploy_allow';services=[]
+    if allow.is_file() and not allow.is_symlink():
+        for line in allow.read_text().splitlines():
+            service=line.split('#',1)[0].strip()
+            if service and all(c.isalnum() or c in '_.-' for c in service):services.append(service)
+    result['deploy_allow']={'path':str(allow),'exists':allow.exists(),'services':services}
+    return result
+
+
+def gates_overview(project):
+    path=project/'.anchor/gates' if project else None
+    report={'path':str(path) if path else None,'exists':bool(path and path.is_file()),'gates':{},'risk':[]}
+    if not report['exists']:return report
+    cp=configparser.ConfigParser(allow_no_value=True,delimiters=('=',),interpolation=None,inline_comment_prefixes=('#',))
+    cp.optionxform=str
+    try:
+        cp.read(path)
+        report['gates']=dict(cp['gates']) if cp.has_section('gates') else {}
+        report['risk']=list(cp['risk']) if cp.has_section('risk') else []
+    except configparser.Error:report['error']='Не удалось разобрать .anchor/gates'
+    return report
+
+
+def versions(home):
+    plugin_root=ROOT
+    manifest=read_json(plugin_root/'.claude-plugin/plugin.json')
+    registry=read_json(home/'.claude/plugins/installed_plugins.json')
+    installed=[]
+    for name,entries in registry.get('plugins',{}).items():
+        if name.split('@')[0]!='anchor':continue
+        if not isinstance(entries,list):entries=[entries]
+        for entry in entries:
+            if not isinstance(entry,dict):continue
+            path=Path(entry['installPath']) if entry.get('installPath') else None
+            found=read_json(path/'.claude-plugin/plugin.json') if path else {}
+            installed.append({'name':name,'version':found.get('version',entry.get('version')),
+                              'scope':entry.get('scope'),'path':str(path) if path else None})
+    market=home/'.claude/plugins/marketplaces/anchor'
+    marketplace=read_json(market/'.claude-plugin/marketplace.json')
+    market_plugin=read_json(market/'.claude-plugin/plugin.json')
+    return {'running':{'root':str(plugin_root),'version':manifest.get('version')},'installed':installed,
+            'marketplace':{'path':str(market),'exists':market.exists(),'name':marketplace.get('name'),
+                           'version':marketplace.get('version'),'plugin_version':market_plugin.get('version')}}
+
+
+def redact(value):
+    # Also scrub a secret if its value is embedded in another setting or command.
+    secrets=sorted({v for k,v in os.environ.items() if SENSITIVE.search(k) and len(v)>=4},key=len,reverse=True)
+    def clean(item):
+        if isinstance(item,str):
+            for secret in secrets:item=item.replace(secret,MASK)
+            return item
+        if isinstance(item,list):return [clean(v) for v in item]
+        if isinstance(item,dict):return {k:clean(v) for k,v in item.items()}
+        return item
+    return clean(value)
+
+
+def overview(settings):
+    rows=[]
+    for key,spec in sorted(discover().items()):
+        value,source=settings.lookup(key,spec.default)
+        defaults=[{**item,'value':masked(spec.env,item['value']),
+                   'expression':masked(spec.env,item['expression'])} for item in spec.defaults]
+        try: baseline=_coerce(key,spec.default) if spec.default is not None else None
+        except SettingsError:baseline=spec.default
+        rows.append({'key':key,'env':spec.env,'environment':masked(spec.env,os.environ.get(spec.env)),
+                     'effective':masked(spec.env,value),'default':masked(spec.env,spec.default),
+                     'source':source,'different_from_default':value!=baseline,'readonly':spec.readonly,
+                     'file_supported':spec.file_supported,
+                     'readers':spec.readers,'defaults':defaults,'description':spec.description,
+                     'interactive':key in INTERACTIVE,'choices':list(spec.choices) if spec.choices else None})
+    hooks=read_json(ROOT/'hooks/hooks.json').get('hooks',{})
+    return redact({'format':'anchor-settings/1','settings':rows,
+        'files':[{'scope':scope,'path':str(path),'exists':path.exists()} for scope,path in settings.paths],
+        'anchor_home':files_overview(settings.home),'project_gates':gates_overview(settings.project),
+        'versions':versions(settings.home),'hooks':hooks})
+
+
+def show_table(report):
+    print('Настройки Anchor · окружение > проект > глобальные > код\n')
+    def cell(value):
+        if value is None:return '—'
+        if value=='':return '""'
+        text=json.dumps(value,ensure_ascii=False) if isinstance(value,(dict,list,bool)) else str(value)
+        return text.replace('\n','\\n').replace('\r','\\r').replace('|','\\|')
+    print('| Ключ / переменная | Окружение | Действует | Умолчание кода | Источник | Читает / смысл |')
+    print('|---|---|---|---|---|---|')
+    for row in report['settings']:
+        defaults=list(dict.fromkeys(cell(d['value']) if d['value'] is not None else cell(d['expression']) for d in row['defaults']))
+        print('| '+' | '.join([cell(row['key']+' / '+row['env'])+(' (только окружение/контекст)' if row['readonly'] else ''),
+            cell(row['environment']),cell(row['effective']),'; '.join(defaults),row['source']+(' *' if row['different_from_default'] else ''),
+            cell(', '.join(row['readers'])+' · '+row['description'])])+' |')
+    print('\n* отличается от умолчания. Контекст запуска не записывается в файл.')
+    print('\nФайлы настроек:')
+    for item in report['files']:print(f"  {item['scope']}: {item['path']} — {'есть' if item['exists'] else 'нет'}")
+    print('\n~/.anchor (без содержимого промптов и токенов):')
+    for name,item in report['anchor_home'].items():
+        if 'count' in item:detail=f"{item['count']}; последние: {', '.join(item['recent']) or '—'}"
+        elif 'services' in item:detail='сервисы: '+(', '.join(item['services']) or '—')
+        else:detail=f"{item['bytes']} байт" if item['bytes'] is not None else 'нет'
+        print(f'  {name}: {detail}')
+    print('\n.anchor/gates: '+('есть' if report['project_gates']['exists'] else 'нет'))
+    for name,command in report['project_gates']['gates'].items():print(f'  {cell(name)} = {cell(command)}')
+    print('  [risk]: '+(', '.join(report['project_gates']['risk']) or '—'))
+    if report['project_gates'].get('error'):print('  '+report['project_gates']['error'])
+    print('\nВерсии: '+json.dumps(report['versions'],ensure_ascii=False))
+    print('Хуки: '+json.dumps(report['hooks'],ensure_ascii=False))
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',nargs='?',choices=('get','set','policy'))
+    parser.add_argument('values',nargs='*')
+    parser.add_argument('--json',action='store_true')
+    parser.add_argument('--scope',choices=('global','project'),default='project')
+    parser.add_argument('--project',type=Path)
+    parser.add_argument('--env',help='Read one ANCHOR_* with a caller-specific default, for shell consumers')
+    parser.add_argument('--default',default=None)
+    args=parser.parse_intermixed_args()
+    try:
+        settings=Settings(args.project)
+        if args.env:
+            if args.action or args.env not in {s.env for s in discover().values()}:
+                raise SettingsError('--env требует имя подключённой переменной без подкоманды')
+            value=getenv(args.env,args.default,project=args.project)
+            # Preserve the existing shell ${VAR:-fallback} convention for path readers.
+            if not value and args.default is not None:value=args.default
+            value=redact(masked(args.env,value))
+            print(json.dumps(value,ensure_ascii=False) if args.json else (value or ''))
+        elif args.action=='set':
+            if not args.values:raise SettingsError('Нужно set <ключ>=<значение> [<ключ>=<значение> ...]')
+            updates={}
+            for item in args.values:
+                if '=' not in item:raise SettingsError('Ожидается <ключ>=<значение>')
+                key,raw=item.split('=',1)
+                try:value=tomllib_value(raw)
+                except ValueError:value=raw
+                updates[key]=value
+            path,changed=settings.set(updates,args.scope)
+            result=redact({'written':str(path),'changes':{k:masked(env_of_key(k),v) for k,v in changed.items()},
+                           'environment_overrides':[k for k in changed if env_of_key(k) in os.environ]})
+            print(json.dumps(result,ensure_ascii=False,indent=2))
+        elif args.action=='get':
+            specs=discover()
+            if len(args.values)!=1:raise SettingsError('Нужно get <ключ>')
+            key=key_of(args.values[0]) if args.values[0].startswith('ANCHOR_') else args.values[0]
+            if key not in specs:raise SettingsError('Неизвестный или неподключённый ключ')
+            value=redact(masked(specs[key].env,settings.get(key,specs[key].default)))
+            print(json.dumps(value,ensure_ascii=False) if args.json else (env_text(value) if value is not None else ''))
+        elif args.action=='policy':
+            specs=discover()
+            print(json.dumps(redact({k:masked(env_of_key(k),settings.get(k,specs[k].default)) for k in (*INTERACTIVE,'main_push_policy')}),ensure_ascii=False,indent=2))
+        else:
+            if args.values:raise SettingsError('Лишние аргументы')
+            report=overview(settings)
+            if args.json:print(json.dumps(report,ensure_ascii=False,indent=2))
+            else:show_table(report)
+    except (SettingsError,OSError) as error:
+        parser.exit(2,'anchor-settings: '+redact(str(error))+'\n')
+
+
+def tomllib_value(raw):
+    import tomllib
+    return tomllib.loads('value = '+raw)['value']
+
+
+def env_of_key(key):
+    from anchor_settings import env_of
+    return env_of(key)
+
+
+if __name__=='__main__':
+    main()

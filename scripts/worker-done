@@ -33,6 +33,7 @@
 set -u
 die() { echo "worker-done: $*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+settings_bin=$(dirname "$0")/anchor-settings
 
 # --- Ожидание оркестратора ----------------------------------------------------
 # Свежесть — по времени внутри маркера, а не по факту файла. Маркер прошлого
@@ -69,7 +70,7 @@ fi
 
 # --- Разбор ключей ------------------------------------------------------------
 summary=; status="done"; title=; anchor=; base=main; skip_gates=0
-trees=(); prs=()
+trees=(); prs=(); review_policies=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --not-done)   status=not_done; shift ;;
@@ -118,6 +119,8 @@ for t in "${trees[@]}"; do
     main|master|HEAD|"$base") die "$t: ветка $b — свою работу сдают из ветки темы, не из $b" ;;
   esac
   [ -n "$(slug_of "$t")" ] || die "$t: нет origin"
+  review_policy=$(python3 "$settings_bin" get review_request_policy --project "$t") || die "$t: неверные настройки"
+  review_policies+=("$review_policy")
   # Незакоммиченное в push не попадёт, а «сделано» с ним — неправда.
   # Неотслеживаемые не валят (там бывают ссылки на окружение), но называются.
   if [ "$status" = "done" ] && [ -n "$(git -C "$t" status --porcelain --untracked-files=no)" ]; then
@@ -140,6 +143,7 @@ except Exception:
     pass')
 [ -n "$atitle" ] || die "якоря $anchor в beads нет (BEADS_DIR=${BEADS_DIR:-не задан})"
 [ -n "$title" ] || title="$anchor: $atitle"
+metrics_file=$(python3 "$settings_bin" --project "${trees[0]}" --env ANCHOR_METRICS_FILE --default "$HOME/.anchor/metrics.jsonl") || die "неверные настройки"
 
 # --- Preflight-гейты (.anchor/gates) ------------------------------------------
 # Самопроверка воркера до push и PR: если в дереве есть .anchor/gates, гоняем
@@ -150,9 +154,9 @@ if [ "$status" = "done" ]; then
     gates_status="skipped"
   else
     here_dir=$(dirname "$0")
-    heavy_bin=${ANCHOR_HEAVY:-$here_dir/heavy}
     for t in "${trees[@]}"; do
       [ -f "$t/.anchor/gates" ] || continue
+      heavy_bin=$(python3 "$settings_bin" --project "$t" --env ANCHOR_HEAVY --default "$here_dir/heavy") || die "$t: неверные настройки"
       gates_status="passed"
       HEAVY_BIN="$heavy_bin" BASE_REF="origin/$base" python3 - "$t" "$t/.anchor/gates" <<'PY' || die "$t: префлайт-гейты (.anchor/gates) не прошли — исправь или передай --not-done"
 import configparser, os, re, subprocess, sys
@@ -216,7 +220,10 @@ fi
 
 # --- push и PR по каждому дереву ------------------------------------------------
 pr_lines=(); branches=()
+tree_index=0
 for t in "${trees[@]}"; do
+  review_policy=${review_policies[$tree_index]}
+  tree_index=$((tree_index + 1))
   b=$(git -C "$t" rev-parse --abbrev-ref HEAD); slug=$(slug_of "$t")
   branches+=("$slug:$b")
   # Имя на сервере — то же, что локально. Если upstream уже другой (ветку
@@ -236,8 +243,8 @@ for t in "${trees[@]}"; do
   esac
   git -C "$t" push -q -u origin "HEAD:refs/heads/$rb" || die "$t: push $rb не прошёл"
 
-  if ! is_github "$t"; then
-    echo "worker-done: $slug: ветка $rb запушена; MR не открываем, сливает оркестратор" >&2
+  if ! is_github "$t" || [ "$review_policy" = "never" ]; then
+    echo "worker-done: $slug: ветка $rb запушена; PR/MR не открываем (хост или review_request_policy), сливает оркестратор" >&2
     continue
   fi
 
@@ -285,7 +292,6 @@ bd comments add "$anchor" "$note" >/dev/null || die "итог в якорь $anc
 # --- Маркер и телеметрия --------------------------------------------------------
 at=$(now)
 now_epoch=$(date +%s)
-metrics_file=${ANCHOR_METRICS_FILE:-$HOME/.anchor/metrics.jsonl}
 mkdir -p "$(dirname "$metrics_file")"
 
 for t in "${trees[@]}"; do

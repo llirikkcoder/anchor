@@ -15,12 +15,14 @@ anchor-deployed — какие тикеты приехали на стенд с 
   ANCHOR_CODE_RE='[A-Z][A-Z0-9]+-[0-9]+'   шаблон кода (по умолчанию такой)
 Печатает «КОД  коммитов  первый заголовок». Только читает.
 """
+
+from anchor_settings import getenv
 import os, re, subprocess, sys
 
 if len(sys.argv) != 3:
     sys.exit(__doc__)
 old, new = sys.argv[1:]
-code_re = re.compile(os.environ.get("ANCHOR_CODE_RE", r"\b[A-Z][A-Z0-9]+-[0-9]+\b"))
+code_re = re.compile(getenv("ANCHOR_CODE_RE", r"\b[A-Z][A-Z0-9]+-[0-9]+\b"))
 p = subprocess.run(["git", "log", "--format=%H%x1f%s%x1f%b%x1e", f"{old}..{new}"],
                    capture_output=True, text=True)
 if p.returncode:

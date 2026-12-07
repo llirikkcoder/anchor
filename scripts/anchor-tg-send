@@ -9,14 +9,21 @@ ANCHOR_TG_ENV. Токен на экран не выводится.
 
   echo "<текст>" | anchor-tg-send       код 0 — отправлено
 """
+
+from anchor_settings import getenv, policy
+
 import json, os, subprocess, sys, urllib.parse, urllib.request
+
+if not policy("telegram_escalation"):
+    print("anchor-tg-send: эскалация в Telegram выключена настройкой")
+    sys.exit(0)
 
 common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                         capture_output=True, text=True).stdout.strip()
 chat_file = os.path.join(common, "anchor", "tg-chat")
 if not os.path.exists(chat_file):
     sys.exit(f"нет {chat_file}: спроси у человека его Telegram id и запиши туда одной строкой")
-env = os.path.expanduser(os.environ.get("ANCHOR_TG_ENV", ""))
+env = os.path.expanduser(getenv("ANCHOR_TG_ENV", ""))
 if not env or not os.path.exists(env):
     sys.exit("ANCHOR_TG_ENV не указывает на файл с TELEGRAM_BOT_TOKEN=…")
 tok = next((l.split("=", 1)[1].strip() for l in open(env) if l.startswith("TELEGRAM_BOT_TOKEN=")), "")
