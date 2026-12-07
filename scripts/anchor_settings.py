@@ -17,7 +17,7 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-READ_ONLY = {'ANCHOR_PARENT', 'ANCHOR_KIND', 'ANCHOR_BRANCH_TAIL'}
+READ_ONLY = {'ANCHOR_PARENT', 'ANCHOR_KIND', 'ANCHOR_BRANCH_TAIL', 'ANCHOR_LINK_BIN', 'ANCHOR_STABLE_SCRIPTS'}
 ALIASES = {'ANCHOR_MAX': 'max_workers', 'ANCHOR_POLL': 'queue_poll_seconds', 'ANCHOR_STALE': 'stale_minutes'}
 SENSITIVE = re.compile(r'TOKEN|KEY|SECRET|PASS', re.I)
 MASK = '***'
@@ -43,6 +43,8 @@ DESCRIPTIONS = {
     'ANCHOR_KIND': 'Метка вида воркера в телеметрии',
     'ANCHOR_BRANCH_TAIL': 'Вычисленный хуком хвост имени ветки',
     'ANCHOR_ORCHESTRATOR': 'Имя оркестратора в herdr',
+    'ANCHOR_LINK_BIN': 'Значение 0 — хук старта не заводит ссылки команд плагина в ~/.local/bin',
+    'ANCHOR_STABLE_SCRIPTS': 'Каталог scripts плагина, на который хук ставит ссылки в ~/.local/bin',
     'ANCHOR_MAX': 'Максимум одновременно работающих воркеров',
     'ANCHOR_POLL': 'Пауза проверки свободного места в очереди, секунды',
     'ANCHOR_STALE': 'Возраст отметки, после которого воркер считается молчащим, минуты',
