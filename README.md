@@ -104,6 +104,9 @@ Claude Code — как плагин:
 
 ## Развитие методологии
 
+Воркеры сами запускают Chrome для UI-проверок:
+[порядок запуска через MCP и CLI](skills/anchor/browser.md).
+
 Локальная память между Claude-сессиями: [пилот claude-mem](docs/claude-mem-pilot.md)
 с проверкой захвата Anchor и исключением проектов HAQ.
 
