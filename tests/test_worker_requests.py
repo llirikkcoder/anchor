@@ -351,6 +351,15 @@ class PluginBinTests(Base):
         self.assertEqual({rs[r] or '' for r in shown}, {'orch', ''})
         self.assertIn('разобрать:', out)
 
+    def test_list_mine_matches_pane_id_of_named_orchestrator(self):
+        # Агент панели w9:p1 зовётся «w-me» (заглушка herdr), а тема писала адресатом pane_id.
+        self.request(env={'ANCHOR_PARENT': 'w9:p1'})
+        self.request(env={'ANCHOR_PARENT': 'orch-aio'})
+        out = self.run_script('anchor-requests', 'list', '--mine', '--brief').stdout
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        rid = [json.loads(f.read_text()) for f in (self.root / 'requests').glob('rq-*.json')]
+        self.assertIn([r['id'] for r in rid if r['orchestrator'] == 'w9:p1'][0], out)
+
 
 class QueuePathAndPlanTests(QueueLabelTests):
     def test_codex_and_agy_workers_get_plugin_bin_on_path(self):

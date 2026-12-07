@@ -40,8 +40,11 @@ def me() -> str:
 def cmd_list(a) -> int:
     rs = all_requests() if a.all else open_requests()
     if a.mine:
-        mine = self_name()
-        rs = [r for r in rs if not mine or r.get("orchestrator") in ("", None, mine)]
+        # Адресат в теме — имя оркестратора ИЛИ его pane_id (как в find_orchestrator
+        # очереди): после `herdr agent rename` запрос с адресатом «w2:p7» не должен пропасть.
+        mine = {x for x in (self_name(), os.environ.get("HERDR_PANE_ID", ""),
+                            os.environ.get("ANCHOR_ORCHESTRATOR", "")) if x}
+        rs = [r for r in rs if not mine or (r.get("orchestrator") or "") in mine | {""}]
     if a.brief:
         for r in rs:
             print("  " + one_line(r))
