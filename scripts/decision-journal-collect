@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""Сборщик журнала решений Кирилла.
+
+Собирает новые записи (decisions) и полосы работы (lanes) из:
+  - доски вопросов (выгрузка коллекции questions: --board-dir, делает агент через
+    ArtifactData list ... out_dir, доску сборщик не трогает);
+  - комментариев EvaTeam «Решение Кирилла» в тикетах спринта SPR-000245 (только чтение);
+  - очереди ~/.anchor/queue/started, .anchor/done.json в деревьях и bd (полосы).
+
+Результат: каталог с файлами batch-NNN.json. Каждый файл — {"writes": [...]} (до 50
+записей), его `writes` передают в ArtifactData action=batch как есть.
+Уже записанное не дублируется: id записи = хэш (источник + время + ключ источника);
+id из seen.json (его ведёт команда `mark`) и из --known-ids пропускаются.
+
+Примеры:
+  decision-journal-collect --since 2026-12-01 --until 2026-12-08 \\
+      --board-dir /tmp/board/questions --out /tmp/journal-out
+  decision-journal-collect mark /tmp/journal-out      # после успешной записи в базу
+
+Секреты и .env не печатаются; значения токенов в выход не попадают.
+"""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timedelta, timezone
+
+TBILISI = timezone(timedelta(hours=4))
+SEEN = os.path.expanduser("~/.anchor/decision-journal/seen.json")
+QUEUE = os.path.expanduser("~/.anchor/queue/started")
+HAQ_DIR = "/Users/omoto/Projects/_MEDIAOPERATOR/AZ_RAG_ALL/haq-ai-concept"
+SPRINT = "CmfList:3700a0eb-16ea-11f1-8269-00161e24c8f0"  # SPR-000245
+BOARD_URL = "https://claude.ai/artifact/DTtfiCH8NhKgn3qhBV7fCk"
+MARKER = "Решение Кирилла"
+MAX_TEXT = 400
+BY = "w-journal (сборщик)"
+
+SECRET_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_\-]{16,}|Bearer\s+[A-Za-z0-9._\-]{16,}|"
+    r"(?:password|пароль|token|токен|secret|api[_-]?key)\s*[:=]\s*\S+|[A-Fa-f0-9]{40,})"
+)
+
+
+def scrub(s):
+    return SECRET_RE.sub("[скрыто]", s or "")
+
+
+def short(s, n=MAX_TEXT):
+    s = re.sub(r"\s+", " ", scrub(s)).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def rid(prefix, *parts):
+    h = hashlib.sha1("|".join(str(p) for p in parts).encode()).hexdigest()[:12]
+    return f"{prefix}-{h}"
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    s = s.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def project_of(topic, where=""):
+    t = (topic or "").lower()
+    if t.startswith("as-") or t.startswith("spr-") or "haq" in t:
+        return "haq"
+    if "atlas" in t or "атлас" in t:
+        return "atlas"
+    if "anchor" in t or "journal" in t:
+        return "anchor"
+    return "haq" if where.startswith("доска") else "прочее"
+
+
+# ---------- доска ----------
+def from_board(board_dir, lo, hi):
+    out, skipped = [], 0
+    for f in sorted(glob.glob(os.path.join(board_dir, "*.json"))):
+        d = json.load(open(f, encoding="utf-8"))
+        d = d.get("data", d)
+        ts = parse_ts(d.get("answeredAt"))
+        ans = d.get("answer")
+        if not ts or not ans or not (lo <= ts < hi):
+            skipped += 1
+            continue
+        qid = os.path.splitext(os.path.basename(f))[0]
+        ticket = d.get("ticket") or ""
+        topic = ticket if re.match(r"AS-\d+", ticket) else (ticket or qid.split("-")[0])
+        where = f"доска {qid}"
+        pane = d.get("pane") or d.get("worker") or ""
+        outcome = short(d.get("forwardNote") or d.get("closed_note") or "", 300)
+        status = d.get("status", "")
+        outcome = f"[{status}] {outcome}".strip()
+        out.append({
+            "id": rid("d", "board", qid, iso(ts)),
+            "data": {
+                "ts": iso(ts),
+                "text": short(ans),
+                "question": short(d.get("title"), 200),
+                "topic": topic,
+                "project": project_of(topic, where),
+                "where": where,
+                "source": BOARD_URL,
+                "ticket": ticket,
+                "outcome": outcome,
+                "by": BY,
+            },
+        })
+    return out, skipped
+
+
+# ---------- EvaTeam ----------
+def eva_client():
+    from dotenv import dotenv_values
+    import requests
+
+    env = dotenv_values(os.path.join(HAQ_DIR, "get-tickets", ".env"))
+    base, token = env.get("EVA_TEAM_URL"), env.get("EVA_TEAM_TOKEN")
+    if not base or not token:
+        raise RuntimeError("EVA_TEAM_URL/EVA_TEAM_TOKEN не найдены в get-tickets/.env")
+    hdr = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    def rpc(method, **kw):
+        last = None
+        for _ in range(4):
+            r = requests.post(
+                base + "/api/", headers=hdr, timeout=90,
+                json={"method": method, "kwargs": kw, "callid": str(uuid.uuid4()), "jsonrpc": "2.2"},
+            )
+            if r.status_code in (502, 503, 504):
+                last = r.status_code
+                continue
+            r.raise_for_status()
+            d = r.json()
+            if "error" in d:
+                raise RuntimeError(f"RPC {method}: {d['error']}")
+            return d.get("result")
+        raise RuntimeError(f"RPC {method}: HTTP {last}")
+
+    return rpc, base
+
+
+def strip_html(h):
+    h = re.sub(r"<(br|/p|/li|/div)\s*/?>", "\n", h or "")
+    h = re.sub(r"<[^>]+>", "", h)
+    return re.sub(r"&nbsp;", " ", h).replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+
+
+def from_eva(lo, hi):
+    rpc, base = eva_client()
+    me = rpc("CmfPerson.get_current_user")
+    tasks = rpc("CmfTask.list", main_list_id=SPRINT, fields=["id", "code"], limit=1000) or []
+    code = {t["id"]: t.get("code") for t in tasks}
+    comments = rpc(
+        "CmfComment.list", cmf_author_id=me["id"],
+        cmf_created_at__gte=iso(lo), cmf_created_at__lt=iso(hi),
+        fields=["id", "text", "parent_id", "cmf_created_at"], limit=2000,
+    ) or []
+    out = []
+    for c in comments:
+        txt = strip_html(c.get("text"))
+        if MARKER not in txt or c.get("parent_id") not in code:
+            continue
+        ts = parse_ts(c["cmf_created_at"])
+        if not ts or not (lo <= ts < hi):  # фильтр API по дате не срабатывает, режем сами
+            continue
+        t = code[c["parent_id"]]
+        # слова решения — часть после маркера, в одну короткую строку
+        body = txt.split(MARKER, 1)[1].lstrip(" :—-\n")
+        cid = c["id"].split(":")[-1][:8]
+        low = body[:200].lower()
+        where = ("чат оркестратора" if "чат оркестратора" in low else
+                 "окно воркера" if "окн" in low and "воркер" in low else
+                 "Telegram" if "telegram" in low or "телеграм" in low else
+                 f"комментарий EvaTeam {cid}")
+        out.append({
+            "id": rid("d", "eva", c["id"], iso(ts)),
+            "data": {
+                "ts": iso(ts),
+                "text": short(body),
+                "full": short(body, 600),
+                "topic": t,
+                "project": "haq",
+                "where": where,
+                "source": f"{base}/project/Task/{t}",
+                "ticket": t,
+                "outcome": f"комментарий EvaTeam {cid} в {t}",
+                "by": BY,
+            },
+        })
+    return out
+
+
+# ---------- полосы ----------
+def bd_closed():
+    try:
+        r = subprocess.run(
+            ["bd", "list", "--json", "--all", "--limit", "0", "--brief"],
+            cwd=HAQ_DIR, capture_output=True, text=True, timeout=120,
+        )
+        return {i["id"]: i for i in json.loads(r.stdout)}
+    except Exception:
+        return {}
+
+
+def from_lanes(lo, hi):
+    bd = bd_closed()
+    out = []
+    for f in sorted(glob.glob(os.path.join(QUEUE, "*.json"))):
+        stem = os.path.basename(f)[:-5]
+        m = re.match(r"(\d{8})-(\d{6})-", stem)
+        if not m:
+            continue
+        start = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S").astimezone()  # локальное (Тбилиси)
+        d = json.load(open(f, encoding="utf-8"))
+        anchor = d.get("anchor", "")
+        end = None
+        for t in d.get("trees", []):
+            p = os.path.join(t.get("path", ""), ".anchor", "done.json")
+            if os.path.exists(p):
+                try:
+                    dj = json.load(open(p, encoding="utf-8"))
+                    at = parse_ts(dj.get("at"))
+                    if dj.get("anchor") == anchor and at and at >= start.astimezone(timezone.utc):
+                        end = at
+                except Exception:
+                    pass
+        if end is None and bd.get(anchor, {}).get("closed_at"):
+            ca = parse_ts(bd[anchor]["closed_at"])
+            if ca and ca >= start.astimezone(timezone.utc):
+                end = ca
+        if not (lo <= start < hi or (end is not None and lo <= end < hi)):
+            continue  # полосы без конца, начатые до периода, — зависшие старые, не берём
+        label = d.get("label") or anchor
+        mt = re.match(r"(AS-\d+)", label)
+        topic = mt.group(1) if mt else (d.get("name") or anchor)
+        out.append({
+            "id": rid("l", stem),
+            "data": {
+                "topic": topic,
+                "label": label,
+                "start": iso(start),
+                "end": iso(end) if end else "",
+                "worker": d.get("name") or "",
+                "anchor": anchor,
+                "project": project_of(topic if mt else label + " " + anchor),
+                "source": "queue/started/" + stem,
+            },
+        })
+    return out
+
+
+# ---------- состояние ----------
+def load_seen():
+    try:
+        return set(json.load(open(SEEN)))
+    except Exception:
+        return set()
+
+
+def write_batches(items, out_dir):
+    """batch-NNN.json: {"writes": [...]} до 50 записей; данные каждой записи лежат
+    в data/<коллекция>/<id>.json, в writes стоит file_path (как задан --out: короткий относительный путь удобнее вставлять в вызов)."""
+    os.makedirs(out_dir, exist_ok=True)
+    for old in glob.glob(os.path.join(out_dir, "batch-*.json")):
+        os.remove(old)
+    files = []
+    for i in range(0, len(items), 50):
+        writes = []
+        for c, did, data in items[i : i + 50]:
+            dp = os.path.join(out_dir, "data", c, did + ".json")
+            os.makedirs(os.path.dirname(dp), exist_ok=True)
+            json.dump(data, open(dp, "w", encoding="utf-8"), ensure_ascii=False)
+            writes.append({"op": "set", "collection": c, "doc_id": did, "file_path": dp})
+        path = os.path.join(out_dir, f"batch-{i // 50 + 1:03d}.json")
+        json.dump({"writes": writes}, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        files.append(path)
+    return files
+
+
+def cmd_mark(out_dir):
+    seen = load_seen()
+    for f in glob.glob(os.path.join(out_dir, "batch-*.json")):
+        for w in json.load(open(f, encoding="utf-8"))["writes"]:
+            seen.add(f"{w['collection']}/{w['doc_id']}")
+    os.makedirs(os.path.dirname(SEEN), exist_ok=True)
+    json.dump(sorted(seen), open(SEEN, "w"), indent=0)
+    print(f"seen.json: {len(seen)} id")
+
+
+def day(s):
+    return datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=TBILISI).astimezone(timezone.utc)
+
+
+def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "mark":
+        return cmd_mark(sys.argv[2])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", default=(datetime.now(TBILISI) - timedelta(days=1)).strftime("%Y-%m-%d"),
+                    help="первый день (Тбилиси), включительно")
+    ap.add_argument("--until", default=(datetime.now(TBILISI) + timedelta(days=1)).strftime("%Y-%m-%d"),
+                    help="день после последнего (Тбилиси)")
+    ap.add_argument("--board-dir", help="каталог с выгрузкой questions (JSON на вопрос)")
+    ap.add_argument("--known-ids", help="JSON-список 'collection/doc_id', уже лежащих в базе")
+    ap.add_argument("--no-eva", action="store_true")
+    ap.add_argument("--no-lanes", action="store_true")
+    ap.add_argument("--out", default="journal-out")
+    a = ap.parse_args()
+    lo, hi = day(a.since), day(a.until)
+
+    seen = load_seen()
+    if a.known_ids:
+        seen |= set(json.load(open(a.known_ids)))
+
+    items, report = [], []
+    if a.board_dir:
+        recs, sk = from_board(a.board_dir, lo, hi)
+        items += [("decisions", r["id"], r["data"]) for r in recs]
+        report.append(f"доска: {len(recs)} (вне периода или без ответа: {sk})")
+    else:
+        report.append("доска: пропущена (нет --board-dir)")
+    if not a.no_eva:
+        try:
+            recs = from_eva(lo, hi)
+            items += [("decisions", r["id"], r["data"]) for r in recs]
+            report.append(f"EvaTeam: {len(recs)}")
+        except Exception as e:
+            report.append(f"EvaTeam: НЕ СОБРАНО ({type(e).__name__}: {str(e)[:150]})")
+    if not a.no_lanes:
+        recs = from_lanes(lo, hi)
+        items += [("lanes", r["id"], r["data"]) for r in recs]
+        report.append(f"полосы: {len(recs)}")
+
+    # решение с доски, продублированное комментарием EvaTeam, — одна запись
+    board = {d["where"].split(" ", 1)[1]: (i, d) for c, i, d in items if c == "decisions" and d["where"].startswith("доска")}
+    merged, dup = [], 0
+    for c, i, d in items:
+        if c == "decisions" and d["outcome"].startswith("комментарий EvaTeam"):
+            hit = next((b for q, b in board.items() if q in d.get("full", "")), None)
+            if hit:
+                hit[1]["outcome"] += "; " + d["outcome"]
+                dup += 1
+                continue
+        merged.append((c, i, d))
+    items = merged
+    if dup:
+        report.append(f"комментариев EvaTeam слито с записями доски: {dup}")
+    new = [(c, i, d) for c, i, d in items if f"{c}/{i}" not in seen]
+    files = write_batches(new, a.out)
+    nd = sum(1 for c, _, _ in new if c == "decisions")
+    print("\n".join(report))
+    print(f"новых: решений {nd}, полос {len(new) - nd}; уже записано/пропущено: {len(items) - len(new)}")
+    for f in files:
+        print(f)
+
+
+if __name__ == "__main__":
+    main()
