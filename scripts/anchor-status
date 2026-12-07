@@ -258,6 +258,19 @@ def main():
             if out:
                 print("СЛЕД СЛИЯНИЯ:\n" + "\n".join("  " + l for l in out.splitlines()) + "\n")
 
+    # Открытые запросы воркеров на нового воркера: показываем всегда, до любого
+    # раннего выхода, — иначе после сжатия контекста их не вспомнит никто.
+    try:
+        from anchor_requests import open_requests, one_line
+        requests = open_requests()
+    except Exception:
+        requests = []
+    if requests:
+        print(f"ЗАПРОСЫ ВОРКЕРОВ — ждут решения ({len(requests)}): anchor-requests accept|reject <id>")
+        for q in requests:
+            print("  " + one_line(q) + f" → {q.get('orchestrator') or '?'}")
+        print()
+
     if not rows and not orphans and not cleanup:
         print("Воркеров нет, деревьев с работой нет.")
         return

@@ -56,6 +56,8 @@ DESCRIPTIONS = {
     'ANCHOR_AGY_COLOR_SCHEME': 'Схема цветов agy',
     'ANCHOR_GUARD': 'Путь к ограде, выбираемый при запуске воркера',
     'ANCHOR_QUEUE_DIR': 'Каталог очереди тем',
+    'ANCHOR_QUEUE_BIN': 'Исполняемый файл очереди, куда anchor-requests ставит принятые темы',
+    'ANCHOR_REQUESTS_DIR': 'Каталог запросов воркеров на нового воркера',
     'ANCHOR_HEAVY': 'Исполняемый файл очереди тяжёлых команд',
     'ANCHOR_MERGE_LOCK': 'Файл блокировки последовательного сведения',
     'ANCHOR_MERGE_LOGS': 'Каталог журналов сведения',

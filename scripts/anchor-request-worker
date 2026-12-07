@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""
+anchor-request-worker — воркер просит оркестратора дать работу другому воркеру.
+
+ЗАЧЕМ (07.12.2026). Воркер AS-2856 упёрся в протокол OQ, который правит другой
+воркер. Запускать воркеров он не может и написал оркестратору прозой: человек
+не видел, что запрос ушёл, а оркестратор мог не узнать в абзаце просьбу о
+новом воркере. Здесь запрос — файл (~/.anchor/requests/<id>.json) плюс короткое
+сообщение с заголовком «ЗАПРОС ВОРКЕРА <id>»; открытые запросы оркестратор
+видит в сводке (`anchor-status`, хук старта) и закрывает командой
+`anchor-requests accept|reject`.
+
+  anchor-request-worker --why "<зачем>" --task "<задача/бриф>" [опции]
+
+  --why TEXT        зачем нужен другой воркер (обязательно)
+  --task TEXT       что ему поручить (или --task-file ПУТЬ) (обязательно)
+  --kind K          claude | codex (по умолчанию claude)
+  --urgency U       low | normal | high (по умолчанию normal)
+  --reuse ИМЯ       нужен существующий воркер, а не новый (оркестратор перешлёт ему задачу)
+  --repo ПУТЬ       репозиторий для нового воркера (по умолчанию — твой)
+  --anchor ID       твой якорь (по умолчанию — из имени ветки)
+  --to ИМЯ          оркестратор (по умолчанию ANCHOR_PARENT, затем строка роли в CLAUDE.local.md)
+
+Запрос записан, а сообщение не дошло — файл остаётся, код возврата 3: скажи
+человеку «запрос <id> записан, но не доставлен».
+"""
+from anchor_requests import new_id, now, orchestrator_of, save, self_name, send
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+
+def git(*a: str, cwd: str) -> str:
+    r = subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(add_help=True, description=__doc__.split("\n")[1],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--why", required=True)
+    ap.add_argument("--task")
+    ap.add_argument("--task-file")
+    ap.add_argument("--kind", choices=("claude", "codex"), default="claude")
+    ap.add_argument("--urgency", choices=("low", "normal", "high"), default="normal")
+    ap.add_argument("--reuse", default="")
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--anchor", default="")
+    ap.add_argument("--to", default="")
+    a = ap.parse_args()
+
+    task = a.task
+    if a.task_file:
+        task = open(a.task_file).read()
+    if not (task or "").strip() or not a.why.strip():
+        sys.exit("anchor-request-worker: нужны и --why, и --task (или --task-file)")
+
+    tree = git("rev-parse", "--show-toplevel", cwd=os.getcwd()) or os.getcwd()
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=tree)
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=tree)
+    repo = a.repo or (os.path.dirname(common) if common.endswith("/.git") else tree)
+    m = re.match(r"^(?:[^/]*/)?([a-z][a-z0-9-]*-[a-z0-9]{3,8}(?:\.[0-9]+)?)(?:-.*)?$", branch or "")
+    anchor = a.anchor or (m.group(1) if m else "")
+    orch = orchestrator_of(tree, a.to)
+    if not orch:
+        sys.exit("anchor-request-worker: не знаю оркестратора (нет ANCHOR_PARENT и строки роли "
+                 "в CLAUDE.local.md) — укажи --to <имя или pane_id>")
+
+    rid = new_id()
+    req = {"id": rid, "status": "open", "created_at": now(), "orchestrator": orch,
+           "from": {"name": self_name(), "pane": os.environ.get("HERDR_PANE_ID", ""),
+                    "tree": tree, "branch": branch, "anchor": anchor},
+           "why": a.why.strip(), "task": task.strip(), "kind": a.kind, "urgency": a.urgency,
+           "reuse": a.reuse, "repo": repo}
+    p = save(req)
+
+    msg = (f"ЗАПРОС ВОРКЕРА {rid}\n"
+           f"от: {req['from']['name'] or '?'} ({anchor or '?'}) · срочность: {a.urgency} · kind: {a.kind}"
+           + (f" · нужен существующий воркер: {a.reuse}" if a.reuse else " · нужен новый воркер") + "\n"
+           f"зачем: {req['why'][:300]}\n"
+           f"задача: {req['task'][:300]}\n"
+           f"файл: {p}\n"
+           f"принять: anchor-requests accept {rid} --anchor <id якоря> | "
+           f"отклонить: anchor-requests reject {rid} --reason \"…\"")
+    ok, err = send(orch, msg)
+    if ok:
+        print(f"запрос {rid} ушёл оркестратору {orch}: {p}\n"
+              f"Скажи человеку: «запросил воркера, id {rid}». Ответ придёт сообщением; "
+              f"пока ждёшь — worker-state waiting «ответ на запрос {rid}».")
+        return 0
+    print(f"запрос {rid} записан в {p}, но НЕ доставлен оркестратору {orch}: {err}\n"
+          f"Он увидит его в сводке (anchor-status), но скажи человеку: «запрос {rid} записан, не доставлен».",
+          file=sys.stderr)
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
