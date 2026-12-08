@@ -142,6 +142,58 @@ class Lost(Base):
         self.assertEqual((rep['lost'][0]['session'], rep['lost'][0]['resume']), ('', ''))
 
 
+class Restore(Base):
+    """Как вернуть дерево потерянной карточки: git подменён."""
+
+    def lost_row(self, tree, started=None):
+        rep = S.workers_report([card('c-r', 'wr', 'TST-20: потерян', notes=f'tree={tree}')], [],
+                               started or {})
+        return rep['lost'][0]
+
+    def fake_git(self, refs):
+        def run(cmd, cwd=None, timeout=20):
+            return 'sha' if cmd[-1] in refs else ''
+        return patch.object(S, 'run', side_effect=run)
+
+    def test_branch_from_queue_record_local(self):
+        row = self.lost_row('/x/wt/TST-20-a', {'c-r': {'name': 'wr', 'tree': '', 'branch': 'TST-20-real',
+                                                       'repo': '/x/repo'}})
+        with self.fake_git({'refs/heads/TST-20-real'}):
+            plan = S.restore_plan(row, '/x/cwd')
+        self.assertEqual(plan['branch_at'], 'локально')
+        self.assertEqual(plan['add'], 'git -C /x/repo worktree add /x/wt/TST-20-a TST-20-real')
+
+    def test_branch_only_in_origin_from_tree_name(self):
+        row = self.lost_row('/x/wt/TST-21-b')
+        with self.fake_git({'refs/remotes/origin/TST-21-b'}):
+            plan = S.restore_plan(row, '/x/cwd')
+        self.assertEqual(plan['branch_at'], 'в origin')
+        self.assertEqual(plan['add'], 'git -C /x/cwd worktree add /x/wt/TST-21-b TST-21-b')
+
+    def test_no_branch_anywhere(self):
+        row = self.lost_row('/x/wt/TST-22-c')
+        with self.fake_git(set()):
+            plan = S.restore_plan(row, '/x/cwd')
+        self.assertEqual(plan, {'branch': 'TST-22-c', 'branch_at': ''})
+
+    def test_existing_tree_reports_what_to_save(self):
+        tree = self.home / 'wt' / 'TST-23-d'
+        tree.mkdir(parents=True)
+        row = self.lost_row(str(tree))
+        self.assertTrue(row['tree_exists'])
+        self.assertEqual(row['status'], 'in_progress')
+        with patch.object(S, 'tree_state', return_value={'branch': 'TST-23-d', 'unmerged': 2, 'dirty': 1}):
+            plan = S.restore_plan(row, '/x/cwd')
+        self.assertEqual(plan, {'unmerged': 2, 'dirty': 1, 'branch': 'TST-23-d'})
+
+    def test_ticket_code_matches_whole_word_only(self):
+        rep = S.workers_report([card('c-x', 'wx', 'TST-25: короткий код')],
+                               [pane('w9:p1', '', '/x/wt/TST-250-other')], {})
+        self.assertEqual(rep['lost'][0]['worker'], 'wx')
+        self.assertTrue(S.has_code('TST-25', '-x-wt-tst-25-a'))
+        self.assertFalse(S.has_code('TST-25', 'TST-250-other'))
+
+
 class Cli(Base):
     """Сквозной прогон с заглушками bd и herdr на PATH."""
 

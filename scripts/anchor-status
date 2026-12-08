@@ -237,7 +237,7 @@ def note_fields(notes):
 
 
 def started_records():
-    """Записи очереди о запуске: id карточки → {name, tree}. Поздние перекрывают ранние."""
+    """Записи очереди о запуске: id карточки → {name, tree, branch, repo}. Поздние перекрывают ранние."""
     res = {}
     d = HOME / ".anchor" / "queue" / "started"
     if not d.is_dir():
@@ -251,8 +251,9 @@ def started_records():
         if not isinstance(rec, dict) or not rec.get("anchor"):
             continue
         trees = rec.get("trees") or []
-        tree = trees[0].get("path", "") if trees and isinstance(trees[0], dict) else ""
-        res[rec["anchor"]] = {"name": rec.get("name") or "", "tree": tree}
+        t0 = trees[0] if trees and isinstance(trees[0], dict) else {}
+        res[rec["anchor"]] = {"name": rec.get("name") or "", "tree": t0.get("path", ""),
+                              "branch": t0.get("branch", ""), "repo": t0.get("repo", "")}
     return res
 
 
@@ -278,7 +279,7 @@ def claude_session(tree, ticket=""):
     hit = newest([root / re.sub(r"[^A-Za-z0-9-]", "-", tree)]) if tree else None
     if not hit and ticket and root.is_dir():
         code = ticket.lower()
-        hit = newest([d for d in root.iterdir() if d.is_dir() and code in d.name.lower()
+        hit = newest([d for d in root.iterdir() if d.is_dir() and has_code(code, d.name)
                       and not d.name.startswith("-private-tmp")])
         how = "по коду тикета"
     if not hit:
@@ -286,6 +287,12 @@ def claude_session(tree, ticket=""):
     import datetime
     ts = datetime.datetime.fromtimestamp(hit[0]).strftime("%d.%m %H:%M")
     return hit[1].stem, ts, how
+
+
+def has_code(code, text):
+    """Код тикета в тексте отдельным словом: AS-250 не находится в AS-2500-…"""
+    return bool(code) and re.search(r"(?<![A-Za-z0-9])" + re.escape(code) + r"(?![A-Za-z0-9])",
+                                    text or "", re.IGNORECASE) is not None
 
 
 def ball_of(labels):
@@ -318,6 +325,8 @@ def workers_report(cards, panes, started, me_pane=""):
             "bd_status": c.get("status", ""),
             "ball": ball_of(c.get("labels")),
             "tree": notes.get("tree") or rec.get("tree", ""),
+            "branch": rec.get("branch", ""),
+            "repo": rec.get("repo", ""),
             "note_pane": notes.get("pane", ""),
             "model": notes.get("model", ""),
             "panel": None,
@@ -336,8 +345,7 @@ def workers_report(cards, panes, started, me_pane=""):
         lambda it: (lambda p: p["name"] and p["name"] in (it["worker"], it["alt_name"])),
         lambda it: (lambda p: it["tree"] and p["cwd"] == it["tree"]),
         lambda it: (lambda p: it["note_pane"] and p["pane"] == it["note_pane"]),
-        lambda it: (lambda p: it["ticket"] and it["ticket"].lower()
-                    in (Path(p["cwd"]).name + " " + p["name"]).lower()),
+        lambda it: (lambda p: has_code(it["ticket"], Path(p["cwd"]).name + " " + p["name"])),
     ]
     for make in passes:
         for it in items:
@@ -359,7 +367,9 @@ def workers_report(cards, panes, started, me_pane=""):
             session, mtime, how = ("", "", "")
             if kind == "claude":
                 session, mtime, how = claude_session(it["tree"], it["ticket"])
-            row.update(pane="", was_pane=it["note_pane"], status="—", session=session,
+            row.update(branch=it["branch"], repo=it["repo"])
+            row.update(pane="", was_pane=it["note_pane"], status=it["bd_status"] or "—",
+                       session=session,
                        session_at=mtime, session_how=how, alive="нет", cwd="",
                        tree_exists=bool(it["tree"]) and Path(it["tree"]).is_dir())
             row["resume"] = resume_cmd(kind, it["tree"], session)
@@ -367,6 +377,32 @@ def workers_report(cards, panes, started, me_pane=""):
         rows.append(row)
     extra = [p for p in free if p["cwd"]]
     return {"rows": rows, "lost": lost, "extra": extra}
+
+
+def restore_plan(row, repo):
+    """Что спасать и как вернуть дерево потерянной карточки. Только читает git.
+
+    Дерево есть — сколько в нём несливённого и незакоммиченного. Дерева нет —
+    ветка (из записи очереди, иначе имя каталога дерева: в haq-wt они совпадают)
+    и готовая команда worktree add, если ветка есть локально или в origin.
+    """
+    tree = row.get("tree")
+    if not tree:
+        return {}
+    if row.get("tree_exists"):
+        st = tree_state(tree)
+        return {"unmerged": st["unmerged"], "dirty": st["dirty"], "branch": st["branch"]}
+    branch = row.get("branch") or Path(tree).name
+    repo = row.get("repo") or str(repo)
+    if run(["git", "-C", repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"]):
+        where = "локально"
+    elif run(["git", "-C", repo, "rev-parse", "--verify", "--quiet",
+              f"refs/remotes/origin/{branch}"]):
+        where = "в origin"
+    else:
+        return {"branch": branch, "branch_at": ""}
+    return {"branch": branch, "branch_at": where,
+            "add": f"git -C {shlex.quote(repo)} worktree add {shlex.quote(tree)} {shlex.quote(branch)}"}
 
 
 def print_workers(rep):
@@ -390,6 +426,15 @@ def print_workers(rep):
             print(f"  {r['worker'] or '?'} · {r['card']} · {r['title'][:60]}")
             gone = "" if r["tree_exists"] or not r["tree"] else " — дерева нет (удалено?)"
             print(f"    дерево: {r['tree'] or '? (нет tree= в карточке и записи очереди)'}{gone}")
+            plan = r.get("restore") or {}
+            if r["tree_exists"] and plan:
+                print(f"    в дереве: ветка {plan['branch']}, не слито {plan['unmerged']}, "
+                      f"не закоммичено {plan['dirty']}")
+            elif plan.get("add"):
+                print(f"    ветка {plan['branch']} есть {plan['branch_at']}: {plan['add']}")
+            elif plan:
+                print(f"    ветки {plan['branch']} нет ни локально, ни в origin — "
+                      "поднимать только с новым деревом")
             if r["was_pane"]:
                 print(f"    была панель: {r['was_pane']}")
             if r["session"]:
@@ -398,10 +443,9 @@ def print_workers(rep):
             elif r["kind"] == "claude":
                 print("    сессия: не найдена")
             if r.get("resume"):
-                if r["tree"] and not r["tree_exists"]:
-                    print("    сначала вернуть дерево: git worktree add <путь выше> <ветка> "
-                          "(сессия Claude привязана к каталогу)")
-                print(f"    поднять: {r['resume']}")
+                first = "сначала вернуть дерево (строка выше), затем " if (
+                    r["tree"] and not r["tree_exists"]) else ""
+                print(f"    поднять: {first}{r['resume']}")
 
     off = [r for r in rows if r["alive"] == "вне дерева"]
     if off:
@@ -433,6 +477,8 @@ def workers_main(repo):
         return 1
     rep = workers_report(cards, herdr_panes(), started_records(),
                          os.environ.get("HERDR_PANE_ID", ""))
+    for r in rep["lost"]:
+        r["restore"] = restore_plan(r, repo)
     if "--json" in sys.argv:
         print(json.dumps(rep, ensure_ascii=False, indent=1))
     else:
