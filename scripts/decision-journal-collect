@@ -5,7 +5,9 @@
   - доски вопросов (выгрузка коллекции questions: --board-dir, делает агент через
     ArtifactData list ... out_dir, доску сборщик не трогает);
   - комментариев EvaTeam «Решение Кирилла» в тикетах спринта SPR-000245 (только чтение);
-  - очереди ~/.anchor/queue/started, .anchor/done.json в деревьях и bd (полосы).
+  - очереди ~/.anchor/queue/started, .anchor/done.json в деревьях и bd (полосы);
+  - claude-mem (наблюдения type=decision + дословная реплика человека) — только КАНДИДАТЫ
+    в candidates.json, в batch не попадают: агент сверяет каждый с первоисточником.
 
 Результат: каталог с файлами batch-NNN.json. Каждый файл — {"writes": [...]} (до 50
 записей), его `writes` передают в ArtifactData action=batch как есть.
@@ -16,6 +18,7 @@ id из seen.json (его ведёт команда `mark`) и из --known-ids 
   decision-journal-collect --since 2026-12-01 --until 2026-12-08 \\
       --board-dir /tmp/board/questions --out /tmp/journal-out
   decision-journal-collect mark /tmp/journal-out      # после успешной записи в базу
+  decision-journal-collect mark-candidates /tmp/journal-out d-ab12… d-cd34…   # разобранные кандидаты
 
 Секреты и .env не печатаются; значения токенов в выход не попадают.
 """
@@ -205,6 +208,138 @@ def from_eva(lo, hi):
     return out
 
 
+# ---------- claude-mem (кандидаты) ----------
+CMEM_DB = os.path.expanduser("~/.claude-mem/claude-mem.db")
+CMEM_SETTINGS = os.path.expanduser("~/.claude-mem/settings.json")
+CMEM_PROJECTS = ("llirikkcoder/anchor",)
+# Реплика не от человека: сообщения оркестратора, ответы на запросы, вставки, служебные блоки.
+NOT_HUMAN_RE = re.compile(
+    r"^\s*(От оркестратора|Оркестратор w\d|ЗАПРОС rq-|<pasted_content|<command-|<system-reminder|"
+    r"<task-notification|<local-command|\[Artifact comment|Caveat:)", re.I)
+
+
+def cmem_excluded(settings_path=CMEM_SETTINGS):
+    """Шаблоны CLAUDE_MEM_EXCLUDED_PROJECTS: проект или путь, `**` — несколько каталогов."""
+    try:
+        with open(settings_path) as f:
+            raw = json.load(f).get("CLAUDE_MEM_EXCLUDED_PROJECTS", "")
+    except Exception:
+        raw = ""
+    pats = []
+    for p in (x.strip() for x in raw.split(",") if x.strip()):
+        rx = re.escape(p).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+        pats.append(re.compile(f"^{rx}$"))
+    return pats
+
+
+def topic_of_tree(cwd):
+    """Тема дерева: строка роли в CLAUDE.local.md, иначе якорь из .anchor/done.json."""
+    try:
+        with open(os.path.join(cwd, "CLAUDE.local.md")) as f:
+            m = re.search(r"Ты воркер темы (\S+?)\.", f.read())
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(cwd, ".anchor", "done.json")) as f:
+            return json.load(f).get("anchor", "")
+    except Exception:
+        return ""
+
+
+def from_claude_mem(lo, hi, db=CMEM_DB, projects=CMEM_PROJECTS, settings_path=CMEM_SETTINGS):
+    """Кандидаты в решения из claude-mem — подсказки, не записи.
+
+    Берутся наблюдения type=decision; текст кандидата — ДОСЛОВНАЯ реплика человека из
+    user_prompts той же сессии и того же prompt_number. Пересказ наблюдения идёт только
+    в `context`: принцип журнала «пересказ модели не доказательство». База — только чтение.
+    """
+    import sqlite3
+
+    if not os.path.exists(db):
+        raise RuntimeError(f"нет базы {db}")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    q = ",".join("?" * len(projects))
+    rows = con.execute(
+        f"""SELECT o.id, o.title, o.prompt_number, o.created_at, s.id, s.content_session_id, s.cwd, s.project,
+                   u.prompt_text, u.created_at
+            FROM observations o
+            JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id
+            LEFT JOIN user_prompts u ON u.session_db_id = s.id AND u.prompt_number = o.prompt_number
+            WHERE o.type = 'decision' AND s.project IN ({q})
+            ORDER BY o.id""", projects).fetchall()
+    con.close()
+    excl = cmem_excluded(settings_path)
+    groups, skipped = {}, {"исключённый проект": 0, "не реплика человека": 0, "вне периода": 0}
+    for oid, title, pn, ocreated, sid, csid, cwd, proj, prompt, created in rows:
+        if any(p.match(proj or "") or p.match(cwd or "") for p in excl):
+            skipped["исключённый проект"] += 1
+            continue
+        key = (csid, pn)
+        g = groups.setdefault(key, {"obs": [], "cwd": cwd or "", "project": proj,
+                                    "prompt": prompt, "created": created, "obs_at": ocreated})
+        g["obs"].append(f"#{oid} {short(title, 160)}")
+    out = []
+    for (csid, pn), g in groups.items():
+        # связь с репликой порвана: кандидат без текста и времени, пересказом не подменяем;
+        # в период он попадает по времени наблюдения
+        ts = parse_ts(g["created"]) if g["prompt"] is not None else None
+        if g["prompt"] is not None and NOT_HUMAN_RE.match(g["prompt"]):
+            skipped["не реплика человека"] += 1
+            continue
+        at = ts or parse_ts(g["obs_at"])
+        if not at or not (lo <= at < hi):
+            skipped["вне периода"] += 1
+            continue
+        cwd = g["cwd"]
+        topic = topic_of_tree(cwd) if cwd else ""
+        out.append({
+            "id": rid("d", "cmem", csid, pn),
+            "data": {
+                "ts": iso(ts) if ts else "",
+                "text": short(g["prompt"]) if g["prompt"] is not None else "",
+                "topic": topic or g["project"],
+                "project": "anchor" if g["project"] == "llirikkcoder/anchor" else project_of(g["project"]),
+                "where": f"окно воркера (дерево {os.path.basename(cwd)})" if cwd else "окно воркера ?",
+                "outcome": "",
+                "by": BY,
+            },
+            "check": {
+                "session": csid,
+                "prompt_number": pn,
+                "cwd": cwd,
+                "context": g["obs"],
+                "note": ("реплика человека не найдена — текст взять из первоисточника"
+                         if g["prompt"] is None else
+                         "сверить с первоисточником: решение ли это, outcome, where (панель)"),
+            },
+        })
+    return out, skipped
+
+
+def write_candidates(cands, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "candidates.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cands, f, ensure_ascii=False, indent=1)
+    return path
+
+
+def cmd_mark_candidates(out_dir, ids):
+    """Разобранные кандидаты (записанные и отклонённые) больше не предлагаются."""
+    with open(os.path.join(out_dir, "candidates.json"), encoding="utf-8") as f:
+        cands = {c["id"] for c in json.load(f)}
+    bad = [i for i in ids if i not in cands]
+    if bad:
+        sys.exit(f"нет в candidates.json: {', '.join(bad)}")
+    seen = load_seen()
+    seen |= {f"decisions/{i}" for i in ids}
+    os.makedirs(os.path.dirname(SEEN), exist_ok=True)
+    json.dump(sorted(seen), open(SEEN, "w"), indent=0)
+    print(f"seen.json: {len(seen)} id")
+
+
 # ---------- полосы ----------
 def bd_closed():
     try:
@@ -309,6 +444,8 @@ def day(s):
 def main():
     if len(sys.argv) > 2 and sys.argv[1] == "mark":
         return cmd_mark(sys.argv[2])
+    if len(sys.argv) > 3 and sys.argv[1] == "mark-candidates":
+        return cmd_mark_candidates(sys.argv[2], sys.argv[3:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default=(datetime.now(TBILISI) - timedelta(days=1)).strftime("%Y-%m-%d"),
                     help="первый день (Тбилиси), включительно")
@@ -318,6 +455,10 @@ def main():
     ap.add_argument("--known-ids", help="JSON-список 'collection/doc_id', уже лежащих в базе")
     ap.add_argument("--no-eva", action="store_true")
     ap.add_argument("--no-lanes", action="store_true")
+    ap.add_argument("--no-claude-mem", action="store_true", help="без кандидатов из claude-mem")
+    ap.add_argument("--claude-mem-db", default=CMEM_DB)
+    ap.add_argument("--claude-mem-project", action="append",
+                    help=f"проект claude-mem (повторяемый; по умолчанию {', '.join(CMEM_PROJECTS)})")
     ap.add_argument("--out", default="journal-out")
     a = ap.parse_args()
     lo, hi = day(a.since), day(a.until)
@@ -361,6 +502,16 @@ def main():
         report.append(f"комментариев EvaTeam слито с записями доски: {dup}")
     new = [(c, i, d) for c, i, d in items if f"{c}/{i}" not in seen]
     files = write_batches(new, a.out)
+    if not a.no_claude_mem:
+        try:
+            cands, sk = from_claude_mem(lo, hi, a.claude_mem_db, tuple(a.claude_mem_project or CMEM_PROJECTS))
+            fresh = [c for c in cands if f"decisions/{c['id']}" not in seen]
+            path = write_candidates(fresh, a.out)
+            miss = ", ".join(f"{k} {v}" for k, v in sk.items() if v)
+            report.append(f"claude-mem: кандидатов {len(fresh)} (уже разобрано {len(cands) - len(fresh)}"
+                          f"{'; ' + miss if miss else ''}) → {path} — НЕ в batch, только после сверки")
+        except Exception as e:
+            report.append(f"claude-mem: НЕ СОБРАНО ({type(e).__name__}: {str(e)[:150]})")
     nd = sum(1 for c, _, _ in new if c == "decisions")
     print("\n".join(report))
     print(f"новых: решений {nd}, полос {len(new) - nd}; уже записано/пропущено: {len(items) - len(new)}")
