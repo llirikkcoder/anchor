@@ -279,10 +279,130 @@ class HookTests(Base):
         (main / '.beads').mkdir()
         subprocess.run(['git', '-C', str(main), '-c', 'user.name=t', '-c', 'user.email=t@x.y', 'commit', '-q',
                         '--allow-empty', '-m', 'i'], check=True)
-        r = subprocess.run(['sh', str(HOOK)], cwd=main, env={**self.env, 'HERDR_ENV': '1'},
-                           capture_output=True, text=True)
+        # Оркестратор этой панели — «orch» (ANCHOR_PARENT запросившего); панели нет в herdr.
+        env = {**self.env, 'HERDR_ENV': '1', 'HERDR_PANE_ID': 'w2:p7', 'ANCHOR_ORCHESTRATOR': 'orch'}
+        r = subprocess.run(['sh', str(HOOK)], cwd=main, env=env, capture_output=True, text=True)
         self.assertIn('Запросы воркеров ждут решения', r.stdout)
         self.assertIn(self.only_request()['id'], r.stdout)
+        # Чужому оркестратору — не показываем.
+        r = subprocess.run(['sh', str(HOOK)], cwd=main, env={**env, 'ANCHOR_ORCHESTRATOR': 'orch-aio'},
+                           capture_output=True, text=True)
+        self.assertNotIn('Запросы воркеров ждут решения', r.stdout)
+
+    def test_main_tree_without_beads_still_shows_requests(self):
+        self.request()
+        main = self.root / 'main'
+        subprocess.run(['git', 'init', '-q', '-b', 'main', str(main)], check=True)
+        subprocess.run(['git', '-C', str(main), '-c', 'user.name=t', '-c', 'user.email=t@x.y', 'commit', '-q',
+                        '--allow-empty', '-m', 'i'], check=True)
+        env = {**self.env, 'HERDR_ENV': '1', 'HERDR_PANE_ID': 'w2:p7', 'ANCHOR_ORCHESTRATOR': 'orch'}
+        r = subprocess.run(['sh', str(HOOK)], cwd=main, env=env, capture_output=True, text=True)
+        self.assertIn(self.only_request()['id'], r.stdout)
+
+    def test_hook_links_missing_plugin_commands_into_local_bin_only(self):
+        stable = self.root / 'stable'
+        stable.mkdir()
+        for n in ('anchor-requests', 'worker-done'):
+            (stable / n).write_text('#!/bin/sh\n')
+            (stable / n).chmod(0o755)
+        local = self.root / '.local' / 'bin'
+        local.mkdir(parents=True)
+        (local / 'worker-done').write_text('чужой файл')  # не трогаем
+        repo = self.root / 'plain'
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        env = {**self.env, 'ANCHOR_STABLE_SCRIPTS': str(stable)}
+        subprocess.run(['sh', str(HOOK)], cwd=repo, env=env, capture_output=True, text=True)
+        self.assertEqual(os.readlink(local / 'anchor-requests'), str(stable / 'anchor-requests'))
+        self.assertEqual((local / 'worker-done').read_text(), 'чужой файл')
+        self.assertFalse((local / 'anchor-queue').exists())  # в стабильном каталоге нет — ссылки нет
+        (local / 'anchor-requests').unlink()
+        subprocess.run(['sh', str(HOOK)], cwd=repo, env={**env, 'ANCHOR_LINK_BIN': '0'}, capture_output=True)
+        self.assertFalse(os.path.lexists(local / 'anchor-requests'))
+
+
+class PluginBinTests(Base):
+    """bin/ плагина: Claude Code кладёт его в PATH Bash; Codex и agy получают его от запускателя."""
+    BIN = SCRIPTS.parent / 'bin'
+
+    def test_every_wrapper_runs_an_existing_script(self):
+        names = sorted(p.name for p in self.BIN.iterdir())
+        self.assertIn('anchor-requests', names)
+        self.assertIn('anchor-request-worker', names)
+        self.assertNotIn('worker-guard', names)  # ограда — по своему пути, не по PATH
+        for n in names:
+            self.assertTrue(os.access(self.BIN / n, os.X_OK), n)
+            self.assertTrue(os.access(SCRIPTS / n, os.X_OK), n)
+        r = subprocess.run([str(self.BIN / 'anchor-requests'), 'list'], capture_output=True, text=True, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('открытых запросов нет', r.stdout)
+
+    def test_list_mine_shows_only_own_and_unaddressed(self):
+        for orch in ('orch', 'orch-aio'):
+            self.request(env={'ANCHOR_PARENT': orch})
+        f = sorted((self.root / 'requests').glob('rq-*.json'))[0]
+        r = json.loads(f.read_text())
+        r.update(id='rq-noaddr', orchestrator='')  # без адресата — видят все
+        (self.root / 'requests' / 'rq-noaddr.json').write_text(json.dumps(r))
+        out = self.run_script('anchor-requests', 'list', '--mine',
+                              env={'HERDR_PANE_ID': 'w2:p7', 'ANCHOR_ORCHESTRATOR': 'orch'}).stdout
+        rs = {json.loads(f.read_text())['id']: json.loads(f.read_text()).get('orchestrator')
+              for f in (self.root / 'requests').glob('rq-*.json')}
+        shown = {rid for rid in rs if rid in out}
+        self.assertEqual({rs[r] or '' for r in shown}, {'orch', ''})
+        self.assertIn('разобрать:', out)
+
+    def test_list_mine_matches_pane_id_of_named_orchestrator(self):
+        # Агент панели w9:p1 зовётся «w-me» (заглушка herdr), а тема писала адресатом pane_id.
+        self.request(env={'ANCHOR_PARENT': 'w9:p1'})
+        self.request(env={'ANCHOR_PARENT': 'orch-aio'})
+        out = self.run_script('anchor-requests', 'list', '--mine', '--brief').stdout
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        rid = [json.loads(f.read_text()) for f in (self.root / 'requests').glob('rq-*.json')]
+        self.assertIn([r['id'] for r in rid if r['orchestrator'] == 'w9:p1'][0], out)
+
+
+class QueuePathAndPlanTests(QueueLabelTests):
+    def test_codex_and_agy_workers_get_plugin_bin_on_path(self):
+        (self.root / 'codex').mkdir()
+        t = self.topic(orchestrator='boss', kind='codex')
+        t['trees'][0]['repo'] = str(self.root)
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.root / 'codex'), 'PATH': '/usr/bin:/bin'}):
+            args = self.q.codex_args(t, str(self.root), 'w9:p1')
+        path = [a for a in args if a.startswith('shell_environment_policy.set.PATH=')][0]
+        self.assertEqual(json.loads(path.split('=', 1)[1]), f'{self.q.BIN}:/usr/bin:/bin')
+        t['kind'] = 'agy'
+        with patch.object(self.q, 'HOME', str(self.root)), patch.object(self.q, 'sh'), \
+                patch.object(self.q, 'wait_kind'), patch.object(self.q, 'write_agy_hooks'):
+            self.q.start_agy(t, str(self.root), 'w9:p1')
+        launcher = (self.root / '.anchor' / 'agy' / 'w-as-2856.sh').read_text()
+        self.assertIn(f'export PATH={self.q.BIN}:"$PATH"', launcher)
+        self.assertTrue(os.path.isfile(os.path.join(self.q.BIN, 'worker-done')))
+
+    def test_foreign_repo_without_workspace_opens_by_cwd(self):
+        calls = []
+
+        def fake(*a):
+            calls.append(a)
+            if a[:2] == ('agent', 'list'):
+                return {'agents': [{'name': 'boss', 'pane_id': 'w2:p7', 'workspace_id': 'w2'}]}
+            if a[:2] == ('workspace', 'list'):
+                return {'workspaces': [{'workspace_id': 'w2', 'worktree': {'repo_root': '/haq', 'repo_key': 'haq'}},
+                                       {'workspace_id': 'w8X', 'worktree': {'repo_root': '/r', 'repo_key': 'r'}}]}
+            if a[:2] == ('worktree', 'list'):
+                return {'source': {'repo_root': '/r'}}  # пространства репо нет
+            if a[:2] == ('worktree', 'open'):
+                return {'root_pane': {'pane_id': 'w8X:p1'}}
+            if a[:2] == ('pane', 'get'):
+                return {'pane': {'workspace_id': 'w8X'}}
+        t = self.topic(orchestrator='boss')
+        with patch.object(self.q, 'herdr_json', side_effect=fake), \
+                patch.object(self.q, 'herdr_socket', return_value=True):
+            plan = self.q.open_plan(t['trees'][0], t)
+            self.assertEqual(plan['where'], ['--cwd', '/r'])
+            self.assertEqual(self.q.open_under_orchestrator(t['trees'][0], t, '/p'), 'w8X:p1')
+        opened = [c for c in calls if c[:2] == ('worktree', 'open')][0]
+        self.assertEqual(opened[2:4], ('--cwd', '/r'))
+        self.assertNotIn('--workspace', opened)
 
 
 if __name__ == '__main__':

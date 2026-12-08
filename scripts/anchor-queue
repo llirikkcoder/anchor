@@ -13,6 +13,7 @@ anchor-queue — очередь запуска тем с потолком чис
 
   anchor-queue add <тема.json>     поставить в очередь (описание — ниже)
   anchor-queue list                что ждёт, что запущено, что не встало
+  anchor-queue plan <тема.json>    сухой прогон: где встанет воркер и как будет подписан
   anchor-queue run                 запускать, пока очередь не опустеет
   anchor-queue run --once          запустить одну (дождавшись места) и выйти —
                                    оркестратору, чтобы сразу поставить ожидание
@@ -77,6 +78,9 @@ POLL = float(getenv("ANCHOR_POLL", "60"))
 PREFIX = getenv("ANCHOR_WORKER_PREFIX", "w-")
 GUARD = getenv("ANCHOR_GUARD", os.path.join(HOME, ".local", "bin", "anchor-worker-guard"))
 HERE = os.path.dirname(os.path.realpath(__file__))
+# bin/ плагина: Claude Code кладёт его в PATH Bash сам (у включённого плагина),
+# Codex и agy плагинов Claude не видят — им каталог добавляет запускатель.
+BIN = os.path.join(os.path.dirname(HERE), "bin")
 PLUGINS_OFF = ["chrome-devtools-mcp@claude-plugins-official", "telegram@claude-plugins-official"]
 
 
@@ -305,28 +309,38 @@ def label_panel(t: dict, pane: str, tree: str) -> None:
         log(f"подпись {title!r} не поставлена: {e}")
 
 
-def open_under_orchestrator(tr: dict, t: dict, path: str) -> str:
-    """worktree open под пространством оркестратора; для чужого репозитория — рядом.
+def open_plan(tr: dict, t: dict) -> dict:
+    """Решение, где откроется рабочее дерево, — без побочных эффектов (его же печатает `plan`).
 
     `worktree open --workspace <ws>` ищет путь среди деревьев репозитория этого
     пространства, поэтому для чужого репозитория он отвечает worktree_not_found
     (так падала очередь с репозиторием anchor под оркестратором HAQ). Там дерево
     открывается под пространством СВОЕГО репозитория и затем ставится в списке
     сразу за блоком оркестратора — линии к нему не будет: herdr связывает
-    только деревья одного репозитория.
+    только деревья одного репозитория. Пространства у репозитория нет —
+    `worktree open --cwd <repo>`: herdr заводит его сам (aio-e5s3, 26.11.2026:
+    клон плагина в marketplaces; проверено на herdr 0.9.1, 07.12.2026).
     """
     ows = parent_workspace(tr["repo"], t["orchestrator"])
-    args = ("--path", path, "--label", tab_title(t), "--no-focus", "--trust-repository")
     if same_repo(ows, tr["repo"]):
-        return herdr_json("worktree", "open", "--workspace", ows, *args)["root_pane"]["pane_id"]
+        return {"orchestrator_ws": ows, "same_repo": True, "where": ["--workspace", ows], "move": False}
     src = herdr_json("worktree", "list", "--cwd", tr["repo"], "--trust-repository")["source"]
     sws = src.get("source_workspace_id")
-    if not sws:
-        raise Fail(f"основное дерево {tr['repo']} не открыто в herdr: открыть пространство репозитория "
-                   f"(herdr workspace create --cwd {tr['repo']}) и поставить тему снова")
-    pane = herdr_json("worktree", "open", "--workspace", sws, *args)["root_pane"]["pane_id"]
+    return {"orchestrator_ws": ows, "same_repo": False, "source_ws": sws or "",
+            "where": ["--workspace", sws] if sws else ["--cwd", tr["repo"]], "move": True}
+
+
+def open_under_orchestrator(tr: dict, t: dict, path: str) -> str:
+    """worktree open под пространством оркестратора; для чужого репозитория — рядом (см. open_plan)."""
+    plan = open_plan(tr, t)
+    args = ("--path", path, "--label", tab_title(t), "--no-focus", "--trust-repository")
+    if not plan["move"]:
+        return herdr_json("worktree", "open", *plan["where"], *args)["root_pane"]["pane_id"]
+    if not plan["source_ws"]:
+        log(f"у {tr['repo']} нет пространства в herdr — herdr заведёт его сам (--cwd)")
+    pane = herdr_json("worktree", "open", *plan["where"], *args)["root_pane"]["pane_id"]
     new_ws = herdr_json("pane", "get", pane)["pane"].get("workspace_id") or pane.split(":")[0]
-    if not place_under(ows, new_ws):
+    if not place_under(plan["orchestrator_ws"], new_ws):
         log("пространство воркера не передвинуто под оркестратора (socket API) — стоит в конце списка")
     return pane
 
@@ -523,6 +537,12 @@ def write_role(t: dict, tree: str, orch: str) -> None:
                 f.write(name + "\n")
 
 
+def with_bin(path: str) -> str:
+    """PATH с bin/ плагина впереди (без повтора)."""
+    rest = [p for p in path.split(os.pathsep) if p and p != BIN]
+    return os.pathsep.join([BIN, *rest])
+
+
 def toml_str(v: str) -> str:
     # Строка TOML в двойных кавычках принимает те же экранирования, что JSON.
     return json.dumps(v, ensure_ascii=False)
@@ -602,6 +622,8 @@ def codex_args(t: dict, tree: str, pane: str) -> list:
             env[k] = os.environ[k]
     env["HERDR_PANE_ID"] = pane
     env["HERDR_WORKSPACE_ID"] = pane.split(":")[0]
+    # Команды плагина (worker-done, anchor-request-worker…) — по имени, как у Claude.
+    env["PATH"] = with_bin(os.environ.get("PATH", ""))
     for k, v in env.items():
         args += ["-c", f"shell_environment_policy.set.{k}={toml_str(v)}"]
     # Хуки PreToolUse срабатывают и без песочницы, код 2 останавливает вызов;
@@ -706,6 +728,7 @@ def start_agy(t: dict, tree: str, pane: str) -> None:
         f.write(f"#!/bin/sh\n# Запуск agy-воркера {t['name']} (тема {t['anchor']}) — пишет anchor-queue.\n")
         for k, v in worker_env(t).items():
             f.write(f"export {k}={shlex.quote(v)}\n")
+        f.write(f"export PATH={shlex.quote(BIN)}:\"$PATH\"\n")
         f.write(f"exec agy {' '.join(shlex.quote(a) for a in agy_args(t, tree))}\n")
     sh("herdr", "pane", "run", pane, f"sh {shlex.quote(launcher)}")
     wait_kind(t, pane, "agy")
@@ -865,11 +888,38 @@ def cmd_run(once: bool) -> None:
             log(f"НЕ ВСТАЛА {f}: {e}")
 
 
+def cmd_plan(path: str) -> None:
+    """Сухой прогон: где встанет тема и как будет подписана — herdr только читается."""
+    t = load_topic(path)
+    t["orchestrator"] = orchestrator_name(t)
+    tr = t["trees"][0]
+    tree = os.path.abspath(tr["path"])
+    print(f"тема {t['anchor']} · {t['kind']} · агент {t['name']} · оркестратор {t['orchestrator']}")
+    print(f"дерево {tree} ({'есть' if os.path.isdir(tree) else 'будет создано git worktree add'})")
+    ws = [w for w in herdr_json("workspace", "list")["workspaces"]
+          if (w.get("worktree") or {}).get("checkout_path") == tree]
+    if ws:
+        print(f"пространство уже открыто: {ws[0]['workspace_id']} — агент встанет в его панель")
+    else:
+        p = open_plan(tr, t)
+        if p["same_repo"]:
+            print(f"тот же репозиторий: worktree open --workspace {p['orchestrator_ws']} (линия под оркестратором)")
+        elif p["source_ws"]:
+            print(f"чужой репозиторий: worktree open --workspace {p['source_ws']} (пространство репо), "
+                  f"затем сразу за блоком {p['orchestrator_ws']}")
+        else:
+            print(f"чужой репозиторий без пространства: worktree open --cwd {tr['repo']} "
+                  f"(herdr заведёт пространство репо), затем сразу за блоком {p['orchestrator_ws']}")
+    print(f"подпись вкладки: «{tab_title(t, '<pane_id>')}»")
+
+
 def main() -> None:
     a = sys.argv[1:]
     try:
         if a[:1] == ["add"] and len(a) == 2:
             cmd_add(a[1])
+        elif a[:1] == ["plan"] and len(a) == 2:
+            cmd_plan(a[1])
         elif a[:1] == ["list"]:
             cmd_list()
         elif a[:1] == ["run"] and a[1:] in ([], ["--once"]):

@@ -6,7 +6,8 @@ anchor-requests — оркестратор разбирает запросы в�
 видны в `anchor-status` и в хуке старта основного дерева — после сжатия
 контекста они не теряются.
 
-  anchor-requests list [--all] [--brief]   открытые (--all — и закрытые)
+  anchor-requests list [--all] [--brief] [--mine]
+                      открытые (--all — и закрытые; --mine — адресованные этой панели и без адресата)
   anchor-requests show <id>
   anchor-requests accept <id> --anchor <id якоря нового воркера> [--label …] [--branch …]
                               [--path …] [--name …] [--kind claude|codex]
@@ -38,6 +39,12 @@ def me() -> str:
 
 def cmd_list(a) -> int:
     rs = all_requests() if a.all else open_requests()
+    if a.mine:
+        # Адресат в теме — имя оркестратора ИЛИ его pane_id (как в find_orchestrator
+        # очереди): после `herdr agent rename` запрос с адресатом «w2:p7» не должен пропасть.
+        mine = {x for x in (self_name(), os.environ.get("HERDR_PANE_ID", ""),
+                            os.environ.get("ANCHOR_ORCHESTRATOR", "")) if x}
+        rs = [r for r in rs if not mine or (r.get("orchestrator") or "") in mine | {""}]
     if a.brief:
         for r in rs:
             print("  " + one_line(r))
@@ -46,6 +53,9 @@ def cmd_list(a) -> int:
         print("открытых запросов нет")
     for r in rs:
         print(one_line(r) + ("" if r["status"] == "open" else f"  [{r['status']}]"))
+    if any(r["status"] == "open" for r in rs):
+        print("\nразобрать: anchor-requests show <id> · accept <id> --to <воркер> · "
+              "accept <id> --anchor <новый якорь> · reject <id> --reason \"…\"")
     return 0
 
 
@@ -132,6 +142,7 @@ def main() -> int:
     s = sub.add_parser("list")
     s.add_argument("--all", action="store_true")
     s.add_argument("--brief", action="store_true")
+    s.add_argument("--mine", action="store_true", help="только адресованные этой панели и без адресата")
     s = sub.add_parser("show")
     s.add_argument("id")
     s = sub.add_parser("accept")

@@ -152,6 +152,7 @@ def orchestrator_of(tree: str, explicit: str = "") -> str:
 
 def one_line(r: dict) -> str:
     who = (r.get("from") or {}).get("name") or "?"
-    reuse = f" · нужен существующий {r['reuse']}" if r.get("reuse") else ""
+    reuse = (f" · нужен существующий {r['reuse']} (anchor-requests accept {r['id']} --to {r['reuse']})"
+             if r.get("reuse") else "")
     return (f"{r['id']} · {r.get('urgency', 'normal')} · {r.get('kind', 'claude')} · от {who} "
             f"({(r.get('from') or {}).get('anchor', '?')}){reuse}: {(r.get('why') or '')[:100]}")

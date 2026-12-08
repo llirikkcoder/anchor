@@ -74,6 +74,36 @@ if [ -n "$here" ] && [ -s "$here/.anchor/dead-ends.md" ]; then
   tail -n 15 "$here/.anchor/dead-ends.md"
 fi
 
+# --- Команды плагина в PATH -------------------------------------------------
+# Claude Code сам кладёт bin/ плагина в PATH Bash. Codex, agy и обычный
+# терминал его не видят: им — ссылки в ~/.local/bin (07.12.2026: оркестратор
+# звал anchor-requests полным путём — ссылки там заводили руками 15.10, новых
+# команд в них не было). Только недостающие и только на стабильный клон
+# marketplace, не на версионный кэш: тот уезжает с каждым обновлением.
+# Чужой файл с тем же именем не трогаем. Выключить — ANCHOR_LINK_BIN=0.
+plugbin="$(cd "$(dirname "$0")/../bin" 2>/dev/null && pwd)"
+stable="${ANCHOR_STABLE_SCRIPTS:-$HOME/.claude/plugins/marketplaces/anchor/scripts}"
+if [ "${ANCHOR_LINK_BIN:-1}" != 0 ] && [ -n "$plugbin" ] && [ -d "$stable" ] && [ -d "$HOME/.local/bin" ]; then
+  for f in "$plugbin"/*; do
+    n=$(basename "$f")
+    if [ ! -e "$HOME/.local/bin/$n" ] && [ ! -L "$HOME/.local/bin/$n" ] && [ -x "$stable/$n" ]; then
+      ln -s "$stable/$n" "$HOME/.local/bin/$n" 2>/dev/null
+    fi
+  done
+fi
+
+# --- Запросы воркеров — оркестратору основного дерева ----------------------
+# Раньше блока beads и ветки: в репозитории без beads или на detached HEAD
+# хук выходил раньше, и оркестратор запросов не видел. Хук срабатывает и после
+# сжатия контекста — запрос не теряется вместе с чатом. Только адресованные
+# этой панели (и без адресата): оркестраторов на машине несколько.
+if [ -n "$here" ] && [ "$here" = "$root" ] && command -v herdr >/dev/null 2>&1; then
+  reqs=$("$(dirname "$0")/../scripts/anchor-requests" list --brief --mine 2>/dev/null)
+  if [ -n "$reqs" ]; then
+    printf '\n📨 Запросы воркеров ждут решения — anchor-requests show|accept|reject <id>:\n%s\n' "$reqs"
+  fi
+fi
+
 command -v bd >/dev/null 2>&1 || exit 0
 
 branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null) || exit 0
@@ -228,12 +258,9 @@ if [ -z "$anchor" ]; then
     printf '   Не --cwd, не worktree create, не workspace create.\n'
     printf '   Работу соседу отдают тоже через herdr — тогда её видно в списке:\n'
     printf '     herdr agent list · herdr agent prompt <id> "…"\n'
-    # Открытые запросы воркеров на нового воркера: хук срабатывает и после
-    # сжатия контекста, поэтому запрос не теряется вместе с чатом.
-    reqs=$("$(dirname "$0")/../scripts/anchor-requests" list --brief 2>/dev/null)
-    if [ -n "$reqs" ]; then
-      printf '\n📨 Запросы воркеров ждут решения (anchor-requests accept|reject <id>):\n%s\n' "$reqs"
-    fi
+    printf '   Дерево ДРУГОГО репозитория (не того, где ты стоишь) так не открыть —\n'
+    printf '   worktree_not_found. Его ставят через anchor-queue: он откроет дерево под\n'
+    printf '   пространством того репо и встанет сразу за тобой; anchor-queue plan <тема.json> — сухой прогон.\n'
   fi
   exit 0
 fi
