@@ -9,7 +9,11 @@ Cloud Sync выключен. Это локальная настройка маш
 Кирилл решил встроить claude-mem в Anchor (08.12.2026) и прошёл мастер установки
 (`http://localhost:37701/?setup=1`). Мастер установил плагин в scope `user`: в глобальных
 `enabledPlugins` теперь `"claude-mem@thedotmack": true`, память пишут **все** сессии Claude Code, не только
-деревья Anchor. Локальное включение в каждом новом дереве больше не нужно. Мастер подключил и другие среды:
+деревья Anchor. Очередь всё равно пишет локальное включение в новые деревья Claude-воркеров (если плагин
+установлен; `ANCHOR_CLAUDE_MEM=0` — нет), чтобы Anchor не зависел от глобального флага, а деревьям HAQ
+(`haq-ai-concept`, `haq-wt`) — локальное **выключение**, оно перекрывает глобальное. Codex читает хуки
+claude-mem глобально (`~/.codex/hooks.json`), локально их не выключить — там HAQ держит только
+`CLAUDE_MEM_EXCLUDED_PROJECTS`. Мастер подключил и другие среды:
 Codex CLI (`~/.codex/hooks.json`, `config.toml`), OpenCode, Kimi, Antigravity, DeepSeek Harness
 (для него нужен `pnpm` — без него шаг падает и мастер висит в «waiting-for-choice»).
 

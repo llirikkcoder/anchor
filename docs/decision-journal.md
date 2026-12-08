@@ -69,3 +69,13 @@ ArtifactData action=set
 с тем же `doc_id` (`id` кандидата), дописав `outcome` и `where` (панель). Затем пометить разобранные — и
 записанные, и отклонённые, чтобы они больше не предлагались:
 `scripts/decision-journal-collect mark-candidates jo d-… d-…`.
+
+## Решения по самому журналу и Anchor
+
+Записи в формате коллекции `decisions`; в базу их вносит оркестратор тем же `doc_id`.
+
+- `d-cb32e99f6c5b` (id кандидата claude-mem, первый найденный и сверенный):
+  `{"ts":"2026-12-08T13:06:51Z","text":"встраивать ли claude-mem в Anchor - да","topic":"haq-ai-concept-a8qa",
+  "project":"anchor","where":"окно воркера w8S","outcome":"оркестратор w2:p7 отдал задачу w8S (rq-261208-170730-c050 → тот же воркер); PR #30",
+  "by":"воркер w8S","source":"https://github.com/llirikkcoder/anchor/pull/30"}`.
+  Первоисточник сверен: реплика Кирилла в окне w8S, подтверждение оркестратора в том же окне.
