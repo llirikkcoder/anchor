@@ -25,6 +25,24 @@ Codex CLI (`~/.codex/hooks.json`, `config.toml`), OpenCode, Kimi, Antigravity, D
   ловят. Содержимое не читалось. Удалять ли и расширять ли исключение — решение Кирилла.
 - Сборщик журнала решений берёт из claude-mem кандидатов (docs/decision-journal.md, «Кандидаты из claude-mem»).
 
+### Решения Кирилла 08.12.2026 (доска вопросов)
+
+- **Среды** (`a8qa1208-claudemem-envs`): расширить на Codex-воркеров только после проверки, что HAQ
+  в Codex исключён; остальные среды мастера не включать.
+  - Проверка 08.12 (`codex exec` 0.174.0 с меткой: в дереве Anchor и в `/private/tmp/haq-wt/…`):
+    **не записался ни один запуск, включая контрольный в Anchor**. Хуки claude-mem в
+    `~/.codex/hooks.json` мастер дописал, но в `hooks.state` `~/.codex/config.toml` они не подтверждены,
+    и Codex их не запускает; все Codex-сессии в базе — импорт истории (без `memory_session_id`).
+    Исключение HAQ в Codex поэтому **не проверено**, Codex-воркерам память **не включена**. Следующий
+    шаг — Кирилл подтверждает хуки claude-mem в интерактивном Codex (настройка безопасности, агент её
+    не делает), затем повторить те же два запуска: в Anchor запись есть, в `haq-wt` — нет.
+  - Мастер уже подключил claude-mem к Antigravity (`~/.gemini/config/hooks.json`, MCP,
+    `~/.agents/rules/claude-mem-context.md`), OpenCode, Kimi и DeepSeek Harness. Antigravity — это и
+    agy-воркеры Anchor: их хуки глобальные, очередь их не выключает. Снять эти среды
+    (`npx claude-mem uninstall --ide <среда>` или мастер) — действие Кирилла.
+- **Телеметрия** (`a8qa1208-claudemem-telemetry`): выключить. Переключатель в мастере меняет Кирилл;
+  на 08.12 `~/.claude-mem/telemetry.json` → `"enabled": true`, мастер выбирал `telemetryEnabled: true`.
+
 Ниже — пилот 07.12 как был; раздел «Исправление» про локальную установку устарел.
 
 ## Что мешало записи

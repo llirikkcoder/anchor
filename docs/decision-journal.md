@@ -79,3 +79,10 @@ ArtifactData action=set
   "project":"anchor","where":"окно воркера w8S","outcome":"оркестратор w2:p7 отдал задачу w8S (rq-261208-170730-c050 → тот же воркер); PR #30",
   "by":"воркер w8S","source":"https://github.com/llirikkcoder/anchor/pull/30"}`.
   Первоисточник сверен: реплика Кирилла в окне w8S, подтверждение оркестратора в том же окне.
+- `d-a8qa1208-claudemem-envs`: `{"ts":"2026-12-08","text":"Расширить на Codex-воркеров после проверки исключения HAQ",
+  "question":"claude-mem: на какие среды кроме Claude","topic":"haq-ai-concept-a8qa","project":"anchor",
+  "where":"доска a8qa1208-claudemem-envs","outcome":"остальные среды мастера не включать; проверка в Codex 08.12 не прошла — хуки claude-mem в Codex не подтверждены, Codex-воркерам не включено (docs/claude-mem-pilot.md)",
+  "by":"воркер w8S"}`. Время ответа — с доски (`answeredAt`), при записи в базу взять оттуда.
+- `d-a8qa1208-claudemem-telemetry`: `{"ts":"2026-12-08","text":"Выключить телеметрию","question":"claude-mem: телеметрия из мастера",
+  "topic":"haq-ai-concept-a8qa","project":"anchor","where":"доска a8qa1208-claudemem-telemetry",
+  "outcome":"переключатель в мастере меняет Кирилл; на 08.12 ещё включена","by":"воркер w8S"}`.
