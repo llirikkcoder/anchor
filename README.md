@@ -34,6 +34,7 @@
 | Хук старта сессии | `hooks/anchor-session-start.sh` | Определяет якорь по имени ветки, переименовывает вкладку herdr в заголовок якоря (только в worktree), печатает, что в теме открыто; показывает последние 15 тупиков из `.anchor/dead-ends.md` и путь к карте кода `graphify-out/GRAPH_REPORT.md`, если она есть; отмечает старт работы в `.anchor/started_at` для телеметрии |
 | `/anchor` | `commands/anchor.md` | Начать тему или вернуться в неё: якорь, ветка, worktree, окружение |
 | `/anchor-done` | `commands/anchor-done.md` | Свести в main, убрать worktree, ветку и вкладку, закрыть якорь |
+| `/anchor-workers` | `commands/anchor-workers.md`, `scripts/anchor-status --workers` | Все открытые воркеры оркестратора одной таблицей: карточки bd `worker:active` против панелей herdr — воркер, панель, тикет, статус, мяч (`waits:<кто>`), жива ли панель. Карточки без живой панели — отдельно, с id последней сессии Claude и командой `claude --resume`; живые вне своего дерева и панели без карточки — тоже. Только читает |
 | Скилл `anchor` | `skills/anchor/SKILL.md` | Как работать по схеме, включая работу с dispatch и соседними сессиями |
 | Настройки | `commands/settings.md`, `scripts/anchor-settings` | `/anchor:settings`: все подключённые ANCHOR-переменные и 12 главных переключателей через диалог; `set key=value --scope global|project`, `--json`; окружение > проект > глобальные > код |
 | Очередь тяжёлых команд | `scripts/heavy` | `heavy <команда>`: тесты и сборка воркеров по очереди, не больше `HEAVY_SLOTS` разом (по умолчанию 1) |

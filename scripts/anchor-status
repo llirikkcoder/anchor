@@ -25,6 +25,10 @@ anchor-status — одна таблица вместо трёх источник
 Запуск:  anchor-status            из каталога репозитория
          anchor-status --wt ПУТЬ  если деревья лежат не рядом
          anchor-status --all      раздел УБРАТЬ — по всем родителям, не только своим
+         anchor-status --workers  все открытые воркеры: карточки bd worker:active против
+                                  панелей herdr — панель, тикет, статус, мяч (waits:<кто>),
+                                  жива ли панель; для карточек без панели — id сессии и
+                                  команда --resume. --beads-dir ПУТЬ, --json. Слэш: /anchor-workers
          anchor-status --mark     единственное, что пишет: оставить на якорях слитых PR
                                   след «PR #N слит …, осталось: …» (merge-trace --sweep).
                                   Ловит слияние человеком на GitHub; повтор дублей не даёт.
@@ -174,8 +178,272 @@ def ticket_status(code, gt_dir):
     return run([sys.executable, "-c", code_py], cwd=gt_dir, timeout=25)
 
 
+# ─── Режим --workers: все открытые воркеры оркестратора одной таблицей ─────────
+#
+# Карточка bd с меткой worker:active — это воркер, которого оркестратор считает
+# работающим. Панель herdr — то, что работает на самом деле. 08.12.2026 у
+# нескольких карточек (AS-2500, AS-2733 и др.) панели не оказалось или она
+# стояла не там: карточка говорила «работает», а работать было некому. Режим
+# сводит оба источника, показывает, у кого мяч (метка waits:<кто>), и для
+# карточек без живой панели — id сессии, чтобы её поднять через --resume.
+
+HOME = Path.home()
+NOTE_KEY_RE = re.compile(r"(?<![\w-])(pane|tree|model)=(\S+)")
+
+
+def herdr_panes():
+    """Все панели herdr, и безымянные тоже: ключ — имя или id панели."""
+    out = run(["herdr", "agent", "list"])
+    try:
+        d = json.loads(out) if out else {}
+    except json.JSONDecodeError:
+        return []
+    rows = d.get("result", {}).get("agents", d) if isinstance(d, dict) else d
+    res = []
+    for a in rows if isinstance(rows, list) else []:
+        if not isinstance(a, dict) or not a.get("pane_id"):
+            continue
+        res.append({
+            "name": a.get("name") or "",
+            "pane": a["pane_id"],
+            "cwd": a.get("cwd") or "",
+            "status": a.get("agent_status") or "?",
+            "agent": a.get("agent") or "",
+            "session": (a.get("agent_session") or {}).get("value") or "",
+        })
+    return res
+
+
+def bd_active_cards(beads_dir):
+    """Карточки worker:active (закрытые bd сам не отдаёт)."""
+    env = dict(os.environ)
+    if beads_dir:
+        env["BEADS_DIR"] = str(beads_dir)
+    try:
+        r = subprocess.run(["bd", "list", "--label", "worker:active", "--limit=0", "--json"],
+                           capture_output=True, text=True, timeout=30, env=env)
+        data = json.loads(r.stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return data if isinstance(data, list) else None
+
+
+def note_fields(notes):
+    """pane=, tree=, model= из заметок карточки; при повторах — последнее значение."""
+    res = {}
+    for key, val in NOTE_KEY_RE.findall(notes or ""):
+        res[key] = val.rstrip(";,.")
+    return res
+
+
+def started_records():
+    """Записи очереди о запуске: id карточки → {name, tree}. Поздние перекрывают ранние."""
+    res = {}
+    d = HOME / ".anchor" / "queue" / "started"
+    if not d.is_dir():
+        return res
+    for f in sorted(d.glob("*.json")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or not rec.get("anchor"):
+            continue
+        trees = rec.get("trees") or []
+        tree = trees[0].get("path", "") if trees and isinstance(trees[0], dict) else ""
+        res[rec["anchor"]] = {"name": rec.get("name") or "", "tree": tree}
+    return res
+
+
+def claude_session(tree, ticket=""):
+    """Последняя сессия Claude в дереве: (id, время изменения, как найдена).
+
+    Claude хранит сессии в ~/.claude/projects/<путь, где всё кроме [A-Za-z0-9-]
+    заменено на «-»>. Дерево могло переехать (.herdr/worktrees → haq-wt) —
+    тогда ищем каталог с кодом тикета в имени, кроме песочниц /private/tmp.
+    """
+    root = HOME / ".claude" / "projects"
+
+    def newest(dirs):
+        files = []
+        for d in dirs:
+            try:
+                files += [(f.stat().st_mtime, f) for f in d.glob("*.jsonl")]
+            except OSError:
+                pass
+        return max(files) if files else None
+
+    how = "по дереву"
+    hit = newest([root / re.sub(r"[^A-Za-z0-9-]", "-", tree)]) if tree else None
+    if not hit and ticket and root.is_dir():
+        code = ticket.lower()
+        hit = newest([d for d in root.iterdir() if d.is_dir() and code in d.name.lower()
+                      and not d.name.startswith("-private-tmp")])
+        how = "по коду тикета"
+    if not hit:
+        return "", "", ""
+    import datetime
+    ts = datetime.datetime.fromtimestamp(hit[0]).strftime("%d.%m %H:%M")
+    return hit[1].stem, ts, how
+
+
+def ball_of(labels):
+    """У кого мяч: значение метки waits:<кто>, несколько — через запятую."""
+    who = [l.split(":", 1)[1] for l in labels or [] if l.startswith("waits:")]
+    return ",".join(who)
+
+
+def resume_cmd(kind, tree, session):
+    where = f"cd {shlex.quote(tree)} && " if tree else ""
+    if kind == "codex":
+        return where + (f"codex resume {session}" if session else "codex resume --last")
+    if kind == "agy":
+        return ""
+    return where + f"claude --resume {session}" if session else ""
+
+
+def workers_report(cards, panes, started, me_pane=""):
+    """Свести карточки и панели. Чистая функция: на входе данные, на выходе строки."""
+    items = []
+    for c in cards:
+        notes = note_fields(c.get("notes"))
+        rec = started.get(c.get("id"), {})
+        items.append({
+            "card": c.get("id", ""),
+            "worker": c.get("assignee") or rec.get("name") or "",
+            "alt_name": rec.get("name", ""),
+            "title": c.get("title") or "",
+            "ticket": ticket_code(c.get("title") or "", c.get("assignee") or ""),
+            "bd_status": c.get("status", ""),
+            "ball": ball_of(c.get("labels")),
+            "tree": notes.get("tree") or rec.get("tree", ""),
+            "note_pane": notes.get("pane", ""),
+            "model": notes.get("model", ""),
+            "panel": None,
+        })
+
+    free = [p for p in panes if p["pane"] != me_pane]
+
+    def take(item, pred):
+        for p in free:
+            if pred(p):
+                item["panel"] = p
+                free.remove(p)
+                return
+
+    passes = [
+        lambda it: (lambda p: p["name"] and p["name"] in (it["worker"], it["alt_name"])),
+        lambda it: (lambda p: it["tree"] and p["cwd"] == it["tree"]),
+        lambda it: (lambda p: it["note_pane"] and p["pane"] == it["note_pane"]),
+        lambda it: (lambda p: it["ticket"] and it["ticket"].lower()
+                    in (Path(p["cwd"]).name + " " + p["name"]).lower()),
+    ]
+    for make in passes:
+        for it in items:
+            if it["panel"] is None:
+                take(it, make(it))
+
+    rows, lost = [], []
+    for it in items:
+        p = it["panel"]
+        kind = (p or {}).get("agent") or ("codex" if it["model"] == "codex"
+                                          else "agy" if it["model"] == "gemini" else "claude")
+        row = {k: it[k] for k in ("card", "worker", "ticket", "title", "bd_status", "ball", "tree")}
+        row["kind"] = kind
+        if p:
+            in_tree = not it["tree"] or p["cwd"] == it["tree"]
+            row.update(pane=p["pane"], status=p["status"], session=p["session"],
+                       alive="да" if in_tree else "вне дерева", cwd=p["cwd"])
+        else:
+            session, mtime, how = ("", "", "")
+            if kind == "claude":
+                session, mtime, how = claude_session(it["tree"], it["ticket"])
+            row.update(pane="", was_pane=it["note_pane"], status="—", session=session,
+                       session_at=mtime, session_how=how, alive="нет", cwd="",
+                       tree_exists=bool(it["tree"]) and Path(it["tree"]).is_dir())
+            row["resume"] = resume_cmd(kind, it["tree"], session)
+            lost.append(row)
+        rows.append(row)
+    extra = [p for p in free if p["cwd"]]
+    return {"rows": rows, "lost": lost, "extra": extra}
+
+
+def print_workers(rep):
+    rows = rep["rows"]
+    if not rows:
+        print("Карточек worker:active нет.")
+    else:
+        cols = [("воркер", "worker"), ("панель", "pane"), ("тикет", "ticket"),
+                ("статус", "status"), ("мяч", "ball"), ("жива", "alive")]
+        width = {k: max([len(h)] + [len(str(r.get(k) or "—")) for r in rows]) for h, k in cols}
+        print("  ".join(f"{h:<{width[k]}}" for h, k in cols))
+        print("─" * (sum(width.values()) + 2 * (len(cols) - 1)))
+        order = {"нет": 0, "вне дерева": 1, "да": 2}
+        for r in sorted(rows, key=lambda r: (order.get(r["alive"], 3), r["worker"])):
+            print("  ".join(f"{str(r.get(k) or '—'):<{width[k]}}" for _, k in cols))
+
+    if rep["lost"]:
+        print()
+        print(f"БЕЗ ЖИВОЙ ПАНЕЛИ — карточка worker:active есть, воркера нет ({len(rep['lost'])}):")
+        for r in rep["lost"]:
+            print(f"  {r['worker'] or '?'} · {r['card']} · {r['title'][:60]}")
+            gone = "" if r["tree_exists"] or not r["tree"] else " — дерева нет (удалено?)"
+            print(f"    дерево: {r['tree'] or '? (нет tree= в карточке и записи очереди)'}{gone}")
+            if r["was_pane"]:
+                print(f"    была панель: {r['was_pane']}")
+            if r["session"]:
+                print(f"    сессия: {r['session']} (последняя запись {r['session_at']}, "
+                      f"найдена {r['session_how']})")
+            elif r["kind"] == "claude":
+                print("    сессия: не найдена")
+            if r.get("resume"):
+                if r["tree"] and not r["tree_exists"]:
+                    print("    сначала вернуть дерево: git worktree add <путь выше> <ветка> "
+                          "(сессия Claude привязана к каталогу)")
+                print(f"    поднять: {r['resume']}")
+
+    off = [r for r in rows if r["alive"] == "вне дерева"]
+    if off:
+        print()
+        print("ПАНЕЛЬ ЖИВА, НО НЕ В ДЕРЕВЕ КАРТОЧКИ:")
+        for r in off:
+            print(f"  {r['worker']} · {r['pane']} · сидит в {r['cwd']}, дерево {r['tree']}"
+                  + (f" · сессия {r['session']}" if r["session"] else ""))
+
+    if rep["extra"]:
+        print()
+        print("ПАНЕЛИ БЕЗ КАРТОЧКИ worker:active (другой проект или карточку не завели):")
+        for p in rep["extra"]:
+            print(f"  {p['name'] or '(без имени)'} · {p['pane']} · {p['agent']} {p['status']} · {p['cwd']}")
+
+
+def workers_main(repo):
+    beads_dir = None
+    if "--beads-dir" in sys.argv:
+        beads_dir = Path(sys.argv[sys.argv.index("--beads-dir") + 1])
+    elif os.environ.get("BEADS_DIR"):
+        beads_dir = Path(os.environ["BEADS_DIR"])
+    elif (repo / ".beads").is_dir():
+        beads_dir = repo / ".beads"
+    cards = bd_active_cards(beads_dir)
+    if cards is None:
+        print("bd не ответил: карточек worker:active не прочитать "
+              "(нужен bd и каталог .beads — --beads-dir ПУТЬ).")
+        return 1
+    rep = workers_report(cards, herdr_panes(), started_records(),
+                         os.environ.get("HERDR_PANE_ID", ""))
+    if "--json" in sys.argv:
+        print(json.dumps(rep, ensure_ascii=False, indent=1))
+    else:
+        print_workers(rep)
+    return 0
+
+
 def main():
     repo = Path.cwd()
+    if "--workers" in sys.argv:
+        sys.exit(workers_main(repo))
     wt_root = None
     if "--wt" in sys.argv:
         wt_root = Path(sys.argv[sys.argv.index("--wt") + 1])
