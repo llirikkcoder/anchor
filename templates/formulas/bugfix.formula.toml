@@ -16,11 +16,16 @@ required = true
 
 [[steps]]
 id = "repro"
-title = "Воспроизвести {{ticket}} падающим тестом на синтетике"
+title = "Воспроизвести {{ticket}} падающим сценарием на синтетике"
+description = """
+Сценарий «Дано / Когда / Тогда» с командой проверки — в .anchor/specs.md
+(заготовка: anchor-specs template). Сейчас он красный: anchor-specs check.
+Сценарий коммитится вместе с кодом: это то, что следующий агент обязан сохранить.
+"""
 
 [[steps]]
 id = "fix"
-title = "Починить {{ticket}}; новый тест зелёный"
+title = "Починить {{ticket}}; anchor-specs check — все сценарии зелёные"
 needs = ["repro"]
 
 [[steps]]
@@ -30,14 +35,14 @@ needs = ["fix"]
 
 [[steps]]
 id = "done"
-title = "Сдать worker-done: что сделано и чем проверено"
+title = "Сдать worker-done --why \"<почему так>\": он сам прогонит сценарии"
 needs = ["check"]
 
 # Последний шаг закрывает оркестратор при приёмке: с ним bd закроет и корень,
 # то есть якорь темы. Воркер на нём останавливается.
 [[steps]]
 id = "accept"
-title = "Принять тему — оркестратор (anchor-done)"
+title = "Принять тему — оркестратор: anchor-specs list, ни один сценарий не пропал, anchor-done"
 needs = ["done"]
 
 # Тема для anchor-queue. bd эту таблицу не читает; {{anchor}} — корень молекулы.
@@ -45,6 +50,7 @@ needs = ["done"]
 label = "{{ticket}} {{what}}"
 prompt = """
 Тикет {{ticket}}: {{what}}. Якорь {{anchor}} — bd show {{anchor}}.
+Сначала сценарий в .anchor/specs.md, потом код: приёмка — «все сценарии зелёные».
 Чини только это; соседнее, что заметишь, — anchor-beads found {{anchor}} "<что>", не правкой.
 """
 trees = [

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+anchor-specs — исполняемые сценарии темы: текст «Дано / Когда / Тогда», который
+читает человек, и команда проверки, которую гоняет машина.
+
+ЗАЧЕМ (10.12.2026, по модулям Абдуллина «Event Sourcing» и «Executable
+Specs»). Код агенты пишут почти даром; дорого — понять, то ли построено, и
+знать, какое поведение следующий агент обязан сохранить. Проза постановки и
+описание PR расходятся с кодом молча (PR #32: описание утверждало то, чего код
+не делал). Сценарий с командой проверки разойтись молча не может: он зелёный
+или красный. Постановка темы начинается со сценариев, приёмка — «все зелёные и
+ни один не пропал».
+
+  anchor-specs check [файл] [--base <ref>] [--failed] [--json] [--timeout сек]
+        прогнать проверки; rc 0 — все зелёные, 1 — есть красные или без
+        проверки, 2 — файл не разобран. --base: какие сценарии исчезли
+        относительно ref (их удаление решает приёмка, не воркер).
+  anchor-specs list [файл]       сценарии текстом, без запуска — для ревью
+  anchor-specs template          заготовка файла
+
+Файл по умолчанию — .anchor/specs.md в корне дерева; он коммитится вместе с
+кодом (сценарии — часть PR). worker-done сам гоняет check, если файл есть.
+
+Формат (Markdown, ключевые слова по-русски или по-английски):
+
+  # Спецификация: <что за тема>
+  Фича: <требование одной фразой>          # необязательные «feature clauses»
+
+  ## <название сценария — уникальное>
+  Дано: <исходное состояние>               # Given; продолжение — «И:» / And
+  Когда: <действие>                        # When — обязательно
+  Тогда: <ожидаемый итог>                  # Then — обязательно
+  Проверка: <команда оболочки>             # Check; нет — «не автоматизирован»
+
+Команда запускается в корне дерева; код 0 — сценарий выполнен.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT = ".anchor/specs.md"
+KEYS = {
+    "дано": "given", "given": "given",
+    "когда": "when", "when": "when",
+    "тогда": "then", "then": "then",
+    "и": "and", "and": "and", "но": "and", "but": "and",
+    "проверка": "check", "check": "check",
+    "фича": "feature", "feature": "feature",
+}
+LINE = re.compile(r"^\s*(?:[-*]\s*)?([A-Za-zА-Яа-яЁё]+)\s*:\s*(.*)$")
+TEMPLATE = """# Спецификация: <тема>
+Фича: <требование одной фразой>
+
+## <сценарий: что должно происходить>
+Дано: <исходное состояние>
+Когда: <действие>
+Тогда: <ожидаемый итог>
+Проверка: python3 -m unittest tests.test_x.T.test_y
+"""
+
+
+class Fail(Exception):
+    pass
+
+
+def parse(text: str, where: str = "") -> dict:
+    spec = {"title": "", "features": [], "scenarios": []}
+    cur = None
+    last = None
+    for n, raw in enumerate(text.splitlines(), 1):
+        s = raw.strip()
+        if not s or s.startswith("<!--"):
+            continue
+        if s.startswith("## "):
+            name = s[3:].strip()
+            name = re.sub(r"^(Сценарий|Scenario)\s*:\s*", "", name, flags=re.I)
+            if not name:
+                raise Fail(f"{where}:{n}: у сценария нет названия")
+            cur = {"name": name, "line": n, "given": [], "when": [], "then": [], "check": ""}
+            spec["scenarios"].append(cur)
+            last = None
+            continue
+        if s.startswith("# "):
+            spec["title"] = re.sub(r"^(Спецификация|Specification)\s*:\s*", "", s[2:].strip(), flags=re.I)
+            continue
+        m = LINE.match(s)
+        key = KEYS.get(m.group(1).lower()) if m else None
+        if not key:
+            continue  # пояснения между сценариями — для людей
+        val = m.group(2).strip()
+        if key == "feature":
+            spec["features"].append(val)
+            continue
+        if cur is None:
+            raise Fail(f"{where}:{n}: «{m.group(1)}:» до первого сценария (## …)")
+        if key == "and":
+            if not last:
+                raise Fail(f"{where}:{n}: «И:» без «Дано/Когда/Тогда» перед ним")
+            key = last
+        if key == "check":
+            if cur["check"]:
+                raise Fail(f"{where}:{n}: у сценария «{cur['name']}» вторая проверка")
+            cur["check"] = val
+            last = None
+            continue
+        cur[key].append(val)
+        last = key
+    names = [s["name"] for s in spec["scenarios"]]
+    dup = sorted({x for x in names if names.count(x) > 1})
+    if dup:
+        raise Fail(f"{where}: повторяются названия сценариев: {', '.join(dup)}")
+    for s in spec["scenarios"]:
+        if not s["when"] or not s["then"]:
+            raise Fail(f"{where}:{s['line']}: сценарий «{s['name']}» без «Когда» или «Тогда»")
+    return spec
+
+
+def root_of(path: Path) -> Path:
+    r = subprocess.run(["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+                       capture_output=True, text=True)
+    return Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else path.parent
+
+
+def locate(given: str) -> Path:
+    if given:
+        p = Path(given)
+    else:
+        r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        p = Path(r.stdout.strip() or ".") / DEFAULT
+    if not p.is_file():
+        raise Fail(f"нет файла сценариев {p} — заготовка: anchor-specs template > {DEFAULT}")
+    return p.resolve()
+
+
+def load(path: Path) -> dict:
+    return parse(path.read_text(encoding="utf-8"), str(path))
+
+
+def removed_since(path: Path, ref: str, spec: dict) -> list:
+    """Сценарии, которые были в ref и пропали. Нет файла в ref — ничего не пропало."""
+    root = root_of(path)
+    rel = path.relative_to(root)
+    r = subprocess.run(["git", "-C", str(root), "show", f"{ref}:{rel.as_posix()}"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    try:
+        old = parse(r.stdout, f"{ref}:{rel}")
+    except Fail:
+        return []
+    now = {s["name"] for s in spec["scenarios"]}
+    return [s["name"] for s in old["scenarios"] if s["name"] not in now]
+
+
+def run_checks(path: Path, spec: dict, timeout: int) -> list:
+    root = root_of(path)
+    res = []
+    for s in spec["scenarios"]:
+        if not s["check"]:
+            res.append({"name": s["name"], "state": "pending", "rc": None, "tail": []})
+            continue
+        try:
+            r = subprocess.run(["sh", "-c", s["check"]], cwd=root, capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+            rc, out = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except subprocess.TimeoutExpired:
+            rc, out = 124, f"не уложилась в {timeout} с"
+        tail = [ln for ln in out.splitlines() if ln.strip()][-8:]
+        res.append({"name": s["name"], "state": "passed" if rc == 0 else "failed", "rc": rc,
+                    "check": s["check"], "tail": [] if rc == 0 else tail})
+    return res
+
+
+MARK = {"passed": "✓", "failed": "✗", "pending": "○"}
+
+
+def report(path: Path, spec: dict, results: list, removed: list, failed_only: bool) -> str:
+    ok = sum(r["state"] == "passed" for r in results)
+    lines = [f"Сценарии {spec['title'] or path.name}: {ok}/{len(results)} зелёных"]
+    for r in results:
+        if failed_only and r["state"] == "passed":
+            continue
+        tail = {"failed": f" — код {r['rc']}: {r.get('check', '')}",
+                "pending": " — не автоматизирован (нет «Проверка:»)"}.get(r["state"], "")
+        lines.append(f"  {MARK[r['state']]} {r['name']}{tail}")
+        lines += [f"      {t}" for t in r["tail"]]
+    for name in removed:
+        lines.append(f"  ⚠ пропал сценарий «{name}» — решает приёмка")
+    return "\n".join(lines)
+
+
+def cmd_check(a) -> int:
+    path = locate(a.file)
+    spec = load(path)
+    if not spec["scenarios"]:
+        raise Fail(f"{path}: ни одного сценария (## …)")
+    results = run_checks(path, spec, a.timeout)
+    removed = removed_since(path, a.base, spec) if a.base else []
+    passed = sum(r["state"] == "passed" for r in results)
+    if a.json:
+        print(json.dumps({"file": str(path), "title": spec["title"], "passed": passed,
+                          "total": len(results), "removed": removed, "results": results},
+                         ensure_ascii=False))
+    else:
+        print(report(path, spec, results, removed, a.failed))
+    return 0 if passed == len(results) else 1
+
+
+def cmd_list(a) -> int:
+    path = locate(a.file)
+    spec = load(path)
+    print(f"Спецификация: {spec['title'] or path.name} ({len(spec['scenarios'])} сценариев)")
+    for f in spec["features"]:
+        print(f"Фича: {f}")
+    for s in spec["scenarios"]:
+        print(f"\n## {s['name']}")
+        for key, word in (("given", "Дано"), ("when", "Когда"), ("then", "Тогда")):
+            for i, v in enumerate(s[key]):
+                print(f"{word if i == 0 else '  И'}: {v}")
+        print(f"Проверка: {s['check'] or '— нет (не автоматизирован)'}")
+    return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="anchor-specs", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("check"); s.add_argument("file", nargs="?", default="")
+    s.add_argument("--base", default=""); s.add_argument("--failed", action="store_true")
+    s.add_argument("--json", action="store_true"); s.add_argument("--timeout", type=int, default=900)
+    s = sub.add_parser("list"); s.add_argument("file", nargs="?", default="")
+    sub.add_parser("template")
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "template":
+            sys.stdout.write(TEMPLATE)
+            return 0
+        return {"check": cmd_check, "list": cmd_list}[a.cmd](a)
+    except Fail as e:
+        print(f"anchor-specs: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

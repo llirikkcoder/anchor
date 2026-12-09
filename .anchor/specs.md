@@ -1,0 +1,48 @@
+# Спецификация: журнал событий и исполняемые сценарии Anchor
+Фича: «сделано» значит «все сценарии темы зелёные»
+Фича: история темы читается из журналов трекера, а не из памяти
+Фича: старые машинные файлы читаются новым кодом
+
+## красный сценарий не сдаётся
+Дано: в дереве темы .anchor/specs.md, один сценарий красный
+Когда: воркер зовёт worker-done «сделано»
+Тогда: отказ до push, маркера нет, красный сценарий назван
+Проверка: python3 -m unittest -q tests.test_delivery.DeliveryTests.test_red_specs_block_done_before_push
+
+## сдача оставляет причину, счёт сценариев, историю маркеров и следы
+Дано: все сценарии зелёные
+Когда: worker-done --why «…», затем повторная сдача
+Тогда: в якоре «Почему» и отчёт сценариев, в маркере format/why/specs
+И: прежний маркер — строкой в .anchor/done.history.jsonl
+И: в трекере следы commit и handoff
+Проверка: python3 -m unittest -q tests.test_delivery.DeliveryTests.test_green_specs_why_history_format_and_provenance
+
+## пропавший сценарий назван для приёмки
+Дано: сценарий был в базе
+Когда: его удалили из .anchor/specs.md
+Тогда: anchor-specs check --base называет его
+Проверка: python3 -m unittest -q tests.test_anchor_specs_formats.SpecsTest.test_removed_scenarios_are_named
+
+## история темы по времени
+Дано: у задачи след handoff и гейт ожидания
+Когда: anchor-beads trail <задача>
+Тогда: видны и след (один раз, повтор не дублирует), и метка waits
+Проверка: python3 -m unittest -q tests.test_anchor_beads.BeadsTest.test_record_and_trail
+
+## журнал пишется без правки config.yaml трекера
+Дано: events-journal в config.yaml выключен
+Когда: Anchor меняет трекер
+Тогда: изменение есть в bd events, config.yaml не тронут
+Проверка: python3 -m unittest -q tests.test_anchor_beads.BeadsTest.test_journal_written_without_config
+
+## старые маркеры и темы читаются, новее плагина — громкий отказ
+Дано: образцы форматов в tests/fixtures/formats
+Когда: их читают anchor-queue и anchor-status
+Тогда: все поднимаются до текущей версии; запись новее — «обнови плагин»
+Проверка: python3 -m unittest -q tests.test_anchor_specs_formats.FormatsTest
+
+## формула начинает с красного сценария
+Дано: формула bugfix
+Когда: anchor-formula apply
+Тогда: первый готовый шаг — «Воспроизвести … падающим сценарием», в теме format 1
+Проверка: python3 -m unittest -q tests.test_anchor_formula.FormulaTest.test_apply_pours_molecule_and_topic
