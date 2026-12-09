@@ -50,6 +50,7 @@ DESCRIPTIONS = {
     'ANCHOR_POLL': 'Пауза проверки свободного места в очереди, секунды',
     'ANCHOR_STALE': 'Возраст отметки, после которого воркер считается молчащим, минуты',
     'ANCHOR_WORKER_PREFIX': 'Префикс имён воркеров в herdr',
+    'ANCHOR_CLAUDE_MEM': 'Значение 0 — очередь не включает claude-mem в новых деревьях Claude-воркеров (HAQ выключен всегда)',
     'ANCHOR_WORKER_MODEL': 'Модель Claude-воркера; пусто — настройка CLI',
     'ANCHOR_WORKER_ADVISOR': 'Модель советника Claude; пусто — выключен',
     'ANCHOR_CODEX_MODEL': 'Модель Codex; пусто — конфигурация Codex',
