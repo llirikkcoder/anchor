@@ -72,6 +72,24 @@ class AdoptTest(Base):
         self.assertEqual(r['done']['summary'], 'починил вход')
         self.assertNotIn('wait', r)
 
+    def test_done_and_merged_is_cleanup_not_accept(self):
+        """Маркер давно, ветка в origin/main, дерево чистое — принимать нечего, только убрать."""
+        t = self.tree('TST-8', orch='orch-a', marker={'status': 'done', 'at': '2026-12-07T00:00:00Z',
+                                                      'summary': 'старое'})
+        panes = [pane('w1:p1', 'orch-a'), pane('w5:p1', 'w-tst-8', t, 'idle')]
+        def act(state, origin_main='abc123'):
+            with patch.object(S, 'tree_state', return_value=state), \
+                 patch.object(S, 'run', return_value=origin_main):
+                cands = S.adopt_candidates(panes, {})
+            return S.adopt_report(cands, panes, 'orch-a', 'w1:p1')['mine'][0]['action']
+
+        self.assertEqual(act({'branch': 'b', 'unmerged': 0, 'dirty': 0}), 'убрать')
+        self.assertEqual(act({'branch': 'b', 'unmerged': 2, 'dirty': 0}), 'принять')
+        self.assertEqual(act({'branch': 'b', 'unmerged': 0, 'dirty': 1}), 'принять')
+        # git не ответил или нет origin/main: нули не значат «слито»
+        self.assertEqual(act({'branch': '—', 'unmerged': 0, 'dirty': 0}), 'принять')
+        self.assertEqual(act({'branch': 'b', 'unmerged': 0, 'dirty': 0}, origin_main=''), 'принять')
+
     def test_working_with_old_marker_gets_wait(self):
         t = self.tree('TST-2', orch='orch-a', marker={'status': 'done', 'at': '2026-12-01T00:00:00Z'})
         panes = [pane('w1:p1', 'orch-a'), pane('w5:p1', 'w-tst-2', t, 'working')]

@@ -539,6 +539,15 @@ def adopt_candidates(panes, started):
         marker = done_marker(c["tree"]) if c["tree"] else {}
         c["marker"] = marker
         c["parent"] = role_orchestrator(c["tree"]) or c["parent"] or tree_parent(c["tree"], marker)
+        # Сданное и уже слитое — не «прими», а «убери»: иначе хук каждый старт
+        # предлагает принять то, что принято давно.
+        # Нули от tree_state бывают и когда git не ответил или нет origin/main —
+        # «слито» только при известной ветке и живом origin/main.
+        st = tree_state(c["tree"]) if marker and c["status"] != "working" else {}
+        if st and (st.get("branch") in ("", "—") or not run(
+                ["git", "rev-parse", "--verify", "--quiet", "origin/main"], cwd=c["tree"])):
+            st = {}
+        c["state"] = st
     return res
 
 
@@ -552,7 +561,11 @@ def adopt_report(cands, panes, me_name, me_pane):
             continue
         m = c.get("marker") or {}
         row = {k: c[k] for k in ("anchor", "name", "pane", "status", "tree", "parent")}
-        if m and c["status"] != "working":
+        st = c.get("state") or {}
+        if m and c["status"] != "working" and st and not st.get("unmerged") and not st.get("dirty"):
+            row["action"] = "убрать"
+            row["done"] = {"status": m.get("status", ""), "at": m.get("at", "")}
+        elif m and c["status"] != "working":
             row["action"] = "принять"
             row["done"] = {"status": m.get("status", ""), "at": m.get("at", ""),
                            "summary": (m.get("summary") or "")[:300],
@@ -599,6 +612,8 @@ def print_adopt(rep, pending, brief=False):
 
     def line(r):
         head = f"  {r['name'] or '—'} · {r['pane']} · {r['status']} · {r['tree']}"
+        if r["action"] == "убрать":
+            return f"{head}\n    уже в main ({r['done']['at']}): принимать нечего — к уборке, anchor-status (раздел УБРАТЬ)"
         if r["action"] == "принять":
             d = r["done"]
             prs = " ".join(d["prs"])
