@@ -17,7 +17,8 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-READ_ONLY = {'ANCHOR_PARENT', 'ANCHOR_KIND', 'ANCHOR_BRANCH_TAIL', 'ANCHOR_LINK_BIN', 'ANCHOR_STABLE_SCRIPTS'}
+READ_ONLY = {'ANCHOR_PARENT', 'ANCHOR_KIND', 'ANCHOR_BRANCH_TAIL', 'ANCHOR_LINK_BIN', 'ANCHOR_STABLE_SCRIPTS',
+             'ANCHOR_MAIL_DIR'}
 ALIASES = {'ANCHOR_MAX': 'max_workers', 'ANCHOR_POLL': 'queue_poll_seconds', 'ANCHOR_STALE': 'stale_minutes'}
 SENSITIVE = re.compile(r'TOKEN|KEY|SECRET|PASS', re.I)
 MASK = '***'
@@ -58,6 +59,8 @@ DESCRIPTIONS = {
     'ANCHOR_AGY_COLOR_SCHEME': 'Схема цветов agy',
     'ANCHOR_GUARD': 'Путь к ограде, выбираемый при запуске воркера',
     'ANCHOR_QUEUE_DIR': 'Каталог очереди тем',
+    'ANCHOR_MAIL_DIR': 'Каталог почтовых ящиков anchor-mail; читает и хук на sh, поэтому только из окружения',
+    'ANCHOR_FORMULAS_DIR': 'Каталоги формул anchor-formula через двоеточие — раньше проектных и своих',
     'ANCHOR_QUEUE_BIN': 'Исполняемый файл очереди, куда anchor-requests ставит принятые темы',
     'ANCHOR_REQUESTS_DIR': 'Каталог запросов воркеров на нового воркера',
     'ANCHOR_HEAVY': 'Исполняемый файл очереди тяжёлых команд',
