@@ -1,0 +1,3 @@
+#!/bin/sh
+# PATH-обёртка плагина anchor: Claude Code кладёт bin/ плагина в PATH Bash сам.
+exec "$(dirname "$0")/../scripts/anchor-beads" "$@"

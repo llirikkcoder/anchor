@@ -122,7 +122,8 @@ def dirs() -> dict:
 
 def load_topic(path: str) -> dict:
     try:
-        t = json.load(open(path))
+        with open(path) as fh:
+            t = json.load(fh)
     except Exception as e:
         raise Fail(f"{path}: не JSON ({e})")
     # Префикс bd бывает с дефисами (haq-ai-concept-t2cx): bd берёт его из имени каталога.

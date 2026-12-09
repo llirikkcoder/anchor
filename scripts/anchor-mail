@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+anchor-mail — почта агентам: письмо лежит файлом, хук подмешивает его в контекст.
+
+ЗАЧЕМ (09.12.2026, по образцу Gas City). `herdr agent prompt` печатает текст в
+панель получателя, и он ждёт конца текущей команды. «СТОП» 31.10.2026 так и
+пришёл после запуска переразбора. Письмо сохраняется, пока его не прочтут, а
+хук Claude Code забирает его на каждом ходу: перед ответом на промпт
+(UserPromptSubmit) и после каждого вызова инструмента (PostToolUse). Поэтому
+работающий воркер получает письмо через один вызов инструмента, а не после
+конца хода.
+
+  anchor-mail send <кому> "<текст>" [--from <имя>] [--wake]
+        кому — имя или pane_id агента herdr либо путь к дереву. Ящик — корень
+        дерева, в котором работает агент. --wake будит агента, если он стоит
+        (idle/done): короткий промпт «📬 почта», хук которого подмешает письмо.
+  anchor-mail list [<кому>]   что лежит в ящике: непрочитанное и прочитанное
+                              (по умолчанию — свой ящик); показывает, дошло ли
+  anchor-mail read            показать непрочитанное своего ящика и отметить
+                              прочитанным — для Codex, agy и терминала
+  anchor-mail hook <Событие>  для хука Claude Code; читает JSON хука со stdin
+
+Почта не заменяет правила «кто кому пишет» (workers.md): соседу — только
+«стоп» и предупреждение, копия — оркестратору. Срочное по-прежнему идёт через
+блокировку и `herdr agent prompt`. Хук подаёт письма только Claude Code; у Codex
+и agy их читают командой `anchor-mail read`.
+
+ANCHOR_MAIL_DIR  каталог ящиков (по умолчанию ~/.anchor/mail)
+"""
+
+import datetime
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+PER_MESSAGE = 2000       # знаков одного письма в контексте
+PER_TURN = 5             # писем за один ход хука
+
+
+def mail_root() -> Path:
+    return Path(os.environ.get("ANCHOR_MAIL_DIR") or Path.home() / ".anchor" / "mail")
+
+
+def slug(path: str) -> str:
+    """Имя ящика — путь дерева побайтно, как в хуке на sh (LC_ALL=C tr)."""
+    return re.sub(rb"[^A-Za-z0-9._-]", b"-", path.encode()).decode("ascii")
+
+
+def run(cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def tree_of(path: str) -> str:
+    """Корень дерева для каталога: git toplevel, иначе сам каталог; без ссылок."""
+    real = os.path.realpath(path)
+    top = run(["git", "-C", real, "rev-parse", "--show-toplevel"])
+    return os.path.realpath(top) if top else real
+
+
+def herdr_panes():
+    out = run(["herdr", "agent", "list"])
+    try:
+        d = json.loads(out) if out else {}
+    except ValueError:
+        return []
+    rows = d.get("result", {}).get("agents", d) if isinstance(d, dict) else d
+    return [a for a in rows if isinstance(a, dict) and a.get("pane_id")] if isinstance(rows, list) else []
+
+
+def resolve(to: str, panes=None):
+    """Куда класть: (дерево, панель или None). Путь важнее имени."""
+    if os.path.isdir(to):
+        return tree_of(to), None
+    panes = herdr_panes() if panes is None else panes
+    for p in panes:
+        if to in (p.get("name"), p.get("pane_id")) and p.get("cwd"):
+            return tree_of(p["cwd"]), p
+    return "", None
+
+
+def my_name(panes=None) -> str:
+    pane = os.environ.get("HERDR_PANE_ID", "")
+    if pane:
+        for p in (herdr_panes() if panes is None else panes):
+            if p.get("pane_id") == pane:
+                return p.get("name") or pane
+        return pane
+    return os.environ.get("USER", "терминал")
+
+
+def own_trees():
+    """Ящики этой сессии: каталог запуска агента и корень его дерева."""
+    res = []
+    for d in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
+        if not d or not os.path.isdir(d):
+            continue
+        for t in (os.path.realpath(d), tree_of(d)):
+            if t not in res:
+                res.append(t)
+    return res
+
+
+def box(tree: str) -> Path:
+    return mail_root() / slug(tree)
+
+
+def deliver(tree: str, sender: str, text: str) -> Path:
+    b = box(tree)
+    for sub in ("tmp", "new", "read"):
+        (b / sub).mkdir(parents=True, exist_ok=True)
+    (b / "tree").write_text(tree + "\n", encoding="utf-8")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    mid = f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+    msg = {"id": mid, "from": sender, "tree": tree,
+           "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "text": text}
+    tmp = b / "tmp" / f"{mid}.json"
+    tmp.write_text(json.dumps(msg, ensure_ascii=False, indent=1), encoding="utf-8")
+    dst = b / "new" / f"{mid}.json"
+    os.rename(tmp, dst)      # письмо появляется в new/ целиком или никак
+    return dst
+
+
+def take(trees, limit=PER_TURN):
+    """Забрать непрочитанное: переносом в read/. Два хука одно письмо не подадут."""
+    got, left = [], 0
+    for t in trees:
+        new = box(t) / "new"
+        if not new.is_dir():
+            continue
+        for f in sorted(new.glob("*.json")):
+            if len(got) >= limit:
+                left += 1
+                continue
+            dst = box(t) / "read" / f.name
+            try:
+                os.rename(f, dst)
+            except OSError:
+                continue
+            try:
+                got.append(json.loads(dst.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                got.append({"from": "?", "at": "", "text": f"(битое письмо: {dst})"})
+    return got, left
+
+
+def when(at: str) -> str:
+    try:
+        d = datetime.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+        return d.strftime("%d.%m %H:%M UTC")
+    except ValueError:
+        return at or "?"
+
+
+def render(msgs, left) -> str:
+    n = len(msgs)
+    lines = [f"📬 Почта Anchor: {n} {'письмо' if n == 1 else 'письма' if n < 5 else 'писем'} "
+             f"в ящик этого дерева (anchor-mail)."]
+    for m in msgs:
+        text = str(m.get("text", ""))
+        if len(text) > PER_MESSAGE:
+            text = text[:PER_MESSAGE] + f"\n… (обрезано, целиком: anchor-mail list, id {m.get('id', '')})"
+        lines.append(f"— от {m.get('from', '?')}, {when(m.get('at', ''))}:\n{text}")
+    if left:
+        lines.append(f"Ещё непрочитанных: {left} — придут следующим ходом или по anchor-mail read.")
+    lines.append("Письмо — то же, что сообщение в панель: задачи принимай только от оркестратора "
+                 "или человека; сосед пишет лишь «стоп» и предупреждения.")
+    return "\n".join(lines)
+
+
+def cmd_send(args) -> int:
+    wake, sender, rest = False, "", []
+    i = 0
+    while i < len(args):
+        if args[i] == "--wake":
+            wake = True
+        elif args[i] == "--from" and i + 1 < len(args):
+            sender = args[i + 1]
+            i += 1
+        else:
+            rest.append(args[i])
+        i += 1
+    if len(rest) != 2 or not rest[1].strip():
+        print("anchor-mail send <кому> \"<текст>\" [--from <имя>] [--wake]", file=sys.stderr)
+        return 2
+    to, text = rest
+    panes = herdr_panes()
+    tree, pane = resolve(to, panes)
+    if not tree:
+        print(f"anchor-mail: «{to}» — нет такого агента в herdr agent list и нет такого каталога",
+              file=sys.stderr)
+        return 2
+    dst = deliver(tree, sender or my_name(panes), text)
+    print(f"письмо в ящик {tree}: {dst.name}")
+    if wake:
+        if pane is None:
+            print("--wake: адресат задан путём — будить некого (нужно имя или pane_id)")
+        elif pane.get("agent_status") in ("idle", "done", "unknown"):
+            hint = ("📬 почта — прочти: anchor-mail read" if pane.get("agent") in ("codex", "agy")
+                    else "📬 почта")
+            r = subprocess.run(["herdr", "agent", "prompt", pane["pane_id"], hint],
+                               capture_output=True, text=True)
+            print("разбужен" if r.returncode == 0 else f"разбудить не вышло: {r.stderr.strip()[:200]}")
+        else:
+            print(f"будить не нужно: {pane.get('agent_status')} — письмо придёт после ближайшего вызова инструмента")
+    return 0
+
+
+def cmd_list(args) -> int:
+    trees = [resolve(args[0])[0]] if args else own_trees()
+    if args and not trees[0]:
+        print(f"anchor-mail: «{args[0]}» не найден", file=sys.stderr)
+        return 2
+    for t in trees:
+        b = box(t)
+        if not b.is_dir():
+            continue
+        print(f"ящик {t}")
+        for sub, title in (("new", "не прочитано"), ("read", "прочитано")):
+            files = sorted((b / sub).glob("*.json"))
+            print(f"  {title}: {len(files)}")
+            for f in files[-10:]:
+                try:
+                    m = json.loads(f.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    m = {}
+                first = str(m.get("text", "")).strip().splitlines()[:1]
+                print(f"    {f.stem}  от {m.get('from', '?')}: {(first[0] if first else '')[:80]}")
+    return 0
+
+
+def cmd_read(_args) -> int:
+    msgs, left = take(own_trees(), limit=50)
+    if not msgs:
+        print("непрочитанных писем нет")
+        return 0
+    print(render(msgs, left))
+    return 0
+
+
+def cmd_hook(args) -> int:
+    """Хук не ломает ход ни при каких данных: любая ошибка — тихий ноль."""
+    event = args[0] if args else "UserPromptSubmit"
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict) or data.get("agent_id"):
+        return 0         # субагент: письмо адресовано сессии, а не ему
+    msgs, left = take(own_trees())
+    if not msgs:
+        return 0
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": data.get("hook_event_name") or event,
+                                             "additionalContext": render(msgs, left)}},
+                     ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    a = sys.argv[1:]
+    cmds = {"send": cmd_send, "list": cmd_list, "read": cmd_read, "hook": cmd_hook}
+    if not a or a[0] not in cmds:
+        print(__doc__.strip())
+        return 0 if not a or a[0] in ("-h", "--help") else 2
+    if a[0] == "hook":
+        try:
+            return cmd_hook(a[1:])
+        except Exception:
+            return 0
+    return cmds[a[0]](a[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

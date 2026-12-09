@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""
+anchor-beads — механика beads (bd ≥ 1.3), которой Anchor раньше не пользовался:
+гейты вместо меток ожидания, блокировка слияния, находки по ходу, возврат
+задач умерших воркеров, уборка трекера.
+
+ЗАЧЕМ (09.12.2026, разбор beads.gascity.com, решение Кирилла «все берём»).
+Anchor держал в bd только список задач с метками. Ожидание человека жило меткой
+`waits:<кто>`, и `bd ready` о нём не знал. Порядок слияния стопки PR жил текстом
+в описании PR. Слияние воркером шло без общей блокировки. Находку по ходу
+воркер писал строкой в итог, и она терялась.
+
+  anchor-beads wait <id> <кто> "<причина>"   гейт human на задаче + метка waits:<кто>
+  anchor-beads answered <id> [<кто>] [--reason "…"]
+                                             снять гейты human (только этого <кто>) и метку
+  anchor-beads after-pr <id> <номер PR>      гейт gh:pr: задача ждёт слияния этого PR.
+                                             Только номер: PR ищется в репозитории, откуда
+                                             зовут check, — трекер и PR в одном репозитории
+  anchor-beads gates <id>                    открытые гейты задачи; код 1, если они есть
+  anchor-beads check [--dry-run]             bd gate check: закрыть гейты, чьё условие
+                                             выполнено (PR слит, таймер истёк). Звать из
+                                             каталога репозитория — gh смотрит его PR
+  anchor-beads found <якорь> "<заголовок>" [-t bug|task|…] [-p 0-4] [-d "<описание>"]
+                                             находка по ходу: новая задача со связью
+                                             discovered-from на якорь и меткой found
+  anchor-beads slot acquire|release <кто> / slot status
+                                             блокировка слияния проекта (bd merge-slot);
+                                             занято — код 3 и имя держателя
+  anchor-beads reap [--apply]                задачи worker:active в работе, у которых нет
+                                             ни панели, ни сессии, — вернуть в очередь
+                                             (bd reclaim по их id). Без --apply — план
+  anchor-beads tidy                          уборка, только чтение: застрявшие в работе,
+                                             эпики к закрытию, гейты, метка archived
+
+Голый `bd reclaim` не звать никогда. Аренда, которую даёт `bd update --claim`,
+живёт 5 минут, а воркеры её не продлевают: голый reclaim снимает всех живых
+воркеров (09.12.2026 так сняло две живые задачи HAQ). reap ограничивает его
+задачами, чьих воркеров действительно нет.
+
+Трекер — тот, что видит bd: BEADS_DIR или .beads от текущего каталога.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TIMEOUT = 60
+
+
+class Fail(Exception):
+    pass
+
+
+def bd(*args, check=True, want_json=False):
+    cmd = ["bd", *args] + (["--json"] if want_json else [])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT,
+                           stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Fail("нет bd в PATH")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"bd {' '.join(args)}: не ответил за {TIMEOUT} с")
+    if check and r.returncode != 0:
+        raise Fail(f"bd {' '.join(args)}: {(r.stderr or r.stdout).strip()[:300]}")
+    if want_json:
+        try:
+            return json.loads(r.stdout or "null"), r
+        except json.JSONDecodeError:
+            raise Fail(f"bd {' '.join(args)}: не JSON: {r.stdout.strip()[:200]}")
+    return r.stdout, r
+
+
+def one(d):
+    return d[0] if isinstance(d, list) and d else d
+
+
+def show(issue_id):
+    d, _ = bd("show", issue_id, want_json=True)
+    d = one(d)
+    if not isinstance(d, dict):
+        raise Fail(f"{issue_id}: нет такой задачи")
+    return d
+
+
+def open_gates(issue_id):
+    """Открытые гейты, которые держат задачу (связь blocks на задачу типа gate)."""
+    deps, _ = bd("dep", "list", issue_id, want_json=True)
+    res = []
+    for d in deps or []:
+        if d.get("issue_type") != "gate" or d.get("status") == "closed":
+            continue
+        if d.get("dependency_type", "blocks") != "blocks":
+            continue
+        g = show(d["id"])
+        if g.get("status") != "closed":
+            res.append(g)
+    return res
+
+
+def gate_title_who(who):
+    return f"Ждёт {who}: "
+
+
+# --- команды -------------------------------------------------------------------
+
+def cmd_wait(a):
+    reason = a.reason.strip()
+    if not reason:
+        raise Fail("нужна причина: чего именно ждём")
+    title = gate_title_who(a.who) + (reason if len(reason) <= 70 else reason[:69] + "…")
+    g, _ = bd("gate", "create", "--type", "human", "--blocks", a.id, "--reason", reason,
+              "--title", title, want_json=True)
+    gid = one(g)["id"]
+    bd("update", a.id, "--add-label", f"waits:{a.who}")
+    print(f"гейт {gid} держит {a.id}: {title}")
+    print(f"ответ получен — anchor-beads answered {a.id} {a.who}")
+    return 0
+
+
+def cmd_answered(a):
+    gates = [g for g in open_gates(a.id) if g.get("await_type", "human") in ("human", "", None)]
+    if a.who:
+        gates = [g for g in gates if g.get("title", "").startswith(gate_title_who(a.who))]
+    for g in gates:
+        bd("gate", "resolve", g["id"], "--reason", a.reason or "ответ получен")
+        print(f"гейт {g['id']} снят: {g.get('title', '')}")
+    labels = show(a.id).get("labels") or []
+    drop = [l for l in labels if l == f"waits:{a.who}"] if a.who else \
+           [l for l in labels if l.startswith("waits:")]
+    for l in drop:
+        bd("update", a.id, "--remove-label", l)
+        print(f"метка {l} снята с {a.id}")
+    if not gates and not drop:
+        print(f"{a.id}: ждущих гейтов{' ' + a.who if a.who else ''} и меток нет")
+    return 0
+
+
+def cmd_after_pr(a):
+    if not a.pr.isdigit():
+        raise Fail("номер PR — число")
+    g, _ = bd("gate", "create", "--type", "gh:pr", "--await-id", a.pr, "--blocks", a.id,
+              "--reason", f"сначала слить PR #{a.pr}", "--title", f"После PR #{a.pr}",
+              want_json=True)
+    print(f"гейт {one(g)['id']}: {a.id} ждёт слияния PR #{a.pr} "
+          f"(закроется сам на anchor-beads check)")
+    return 0
+
+
+def cmd_gates(a):
+    gates = open_gates(a.id)
+    for g in gates:
+        kind = g.get("await_type") or "human"
+        aw = f" {g['await_id']}" if g.get("await_id") else ""
+        print(f"{g['id']} · {kind}{aw} · {g.get('title', '')}")
+    if not gates:
+        print(f"{a.id}: открытых гейтов нет")
+    return 1 if gates else 0
+
+
+def cmd_check(a):
+    out, r = bd("gate", "check", *(["--dry-run"] if a.dry_run else []), check=False)
+    sys.stdout.write(out)
+    if r.returncode != 0:
+        sys.stderr.write(r.stderr)
+    return r.returncode
+
+
+def cmd_found(a):
+    args = ["create", a.title, "-t", a.type, "-p", str(a.priority),
+            "--deps", f"discovered-from:{a.anchor}", "-l", "found"]
+    if a.description:
+        args += ["-d", a.description]
+    show(a.anchor)  # якорь должен существовать — иначе связь в никуда
+    d, _ = bd(*args, want_json=True)
+    print(f"{one(d)['id']} — находка по ходу {a.anchor}: {a.title}")
+    return 0
+
+
+def slot_state():
+    # Слота ещё нет — bd отвечает кодом 0 и {"error": "not found"}.
+    d, _ = bd("merge-slot", "check", want_json=True)
+    if not isinstance(d, dict) or d.get("error") == "not found":
+        return None
+    return d
+
+
+def cmd_slot(a):
+    if a.action == "status":
+        st = slot_state()
+        if st is None:
+            print("слота слияния нет (заведётся при первом acquire)")
+        elif st.get("available"):
+            print(f"слот {st['id']} свободен")
+        else:
+            print(f"слот {st['id']} держит {st.get('holder')}; ждут: {st.get('waiters') or '—'}")
+        return 0
+    if not a.holder:
+        raise Fail("кто держит слот: anchor-beads slot acquire|release <кто>")
+    if a.action == "acquire":
+        if slot_state() is None:
+            bd("merge-slot", "create")
+        _, r = bd("merge-slot", "acquire", "--holder", a.holder, check=False)
+        if r.returncode != 0:
+            st = slot_state() or {}
+            print(f"слот слияния занят: держит {st.get('holder', '?')}. Подожди его "
+                  f"release или спроси оркестратора; чужой слот не снимай", file=sys.stderr)
+            return 3
+        print(f"слот слияния взят: {a.holder}")
+        return 0
+    st = slot_state()
+    if st is None or st.get("available"):
+        print("слот и так свободен")
+        return 0
+    if st.get("holder") != a.holder:
+        print(f"слот держит {st.get('holder')}, не {a.holder}: не снимаю", file=sys.stderr)
+        return 3
+    bd("merge-slot", "release", "--holder", a.holder)
+    print(f"слот слияния отпущен: {a.holder}")
+    return 0
+
+
+def lost_workers():
+    r = subprocess.run([str(HERE / "anchor-status"), "--workers", "--json"],
+                       capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise Fail(f"anchor-status --workers: {(r.stdout + r.stderr).strip()[:300]}")
+    return json.loads(r.stdout).get("lost", [])
+
+
+def cmd_reap(a):
+    lost = [w for w in lost_workers() if w.get("status") == "in_progress" or w.get("bd_status") == "in_progress"]
+    take, keep = [], []
+    for w in lost:
+        (keep if w.get("session") else take).append(w)
+    for w in keep:
+        print(f"оставить {w['card']}: панели нет, но есть сессия — подними её: {w.get('resume') or '—'}")
+    if not take:
+        print("возвращать в очередь некого")
+        return 0
+    for w in take:
+        print(f"вернуть в очередь {w['card']} ({w.get('ticket') or w.get('title', '')}): ни панели, ни сессии")
+    if not a.apply:
+        print("это план; выполнить — anchor-beads reap --apply")
+        return 0
+    args = ["reclaim", "--label", "worker:active"]
+    for w in take:
+        args += ["--id", w["card"]]
+    out, r = bd(*args, check=False)
+    sys.stdout.write(out)
+    sys.stderr.write(r.stderr)
+    still = [w["card"] for w in take if show(w["card"]).get("status") == "in_progress"]
+    if still:
+        print("аренды нет или она свежая — bd не вернул: " + ", ".join(still)
+              + ". Если воркера точно нет: bd unclaim <id> --force --reason \"…\"")
+    return r.returncode
+
+
+def cmd_tidy(a):
+    def safe(fn, *args):
+        try:
+            return fn(*args)
+        except Fail as e:
+            print(f"  (не прочитать: {e})")
+            return None
+
+    print("УБОРКА ТРЕКЕРА — только чтение")
+    st = safe(lambda: bd("stale", "--days", str(a.days), "--status", "in_progress",
+                         "--limit", "0", want_json=True)[0])
+    if st is not None:
+        st = st if isinstance(st, list) else st.get("issues", [])
+        print(f"В работе без движения {a.days}+ дней: {len(st)}")
+        for i in st[:10]:
+            print(f"  {i['id']} · {i.get('assignee') or '—'} · {i.get('title', '')[:70]}")
+    out = safe(lambda: bd("epic", "close-eligible", "--dry-run")[0])
+    if out is not None:
+        lines = [l for l in out.splitlines() if l.strip() and not l.startswith("No epics")]
+        print("Эпики, у которых всё сделано: " + ("\n  " + "\n  ".join(lines[:10]) if lines else "нет"))
+    gates = safe(lambda: bd("gate", "list", want_json=True)[0])
+    if gates is not None:
+        kinds = {}
+        for g in gates or []:
+            kinds[g.get("await_type") or "human"] = kinds.get(g.get("await_type") or "human", 0) + 1
+        print("Открытые гейты: " + (", ".join(f"{k} {v}" for k, v in sorted(kinds.items())) or "нет"))
+        for g in (gates or [])[:10]:
+            print(f"  {g['id']} · {g.get('title', '')[:70]} · с {g.get('created_at', '')[:10]}")
+    arch = safe(lambda: bd("list", "--label", "archived", "--limit", "0", want_json=True)[0])
+    if arch is not None:
+        live = [i for i in arch or [] if i.get("status") != "closed"]
+        print(f"Метка archived на незакрытых: {len(live)} — закрыть (bd close) или вернуть в работу")
+    print("Сжать давно закрытое: bd admin compact --analyze (решает оркестратор)")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="anchor-beads", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("wait"); s.add_argument("id"); s.add_argument("who"); s.add_argument("reason")
+    s = sub.add_parser("answered"); s.add_argument("id"); s.add_argument("who", nargs="?", default="")
+    s.add_argument("--reason", default="")
+    s = sub.add_parser("after-pr"); s.add_argument("id"); s.add_argument("pr")
+    s = sub.add_parser("gates"); s.add_argument("id")
+    s = sub.add_parser("check"); s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("found"); s.add_argument("anchor"); s.add_argument("title")
+    s.add_argument("-t", "--type", default="task"); s.add_argument("-p", "--priority", type=int, default=2)
+    s.add_argument("-d", "--description", default="")
+    s = sub.add_parser("slot"); s.add_argument("action", choices=["acquire", "release", "status"])
+    s.add_argument("holder", nargs="?", default="")
+    s = sub.add_parser("reap"); s.add_argument("--apply", action="store_true")
+    s = sub.add_parser("tidy"); s.add_argument("--days", type=int, default=14)
+    a = p.parse_args(argv)
+    fn = {"wait": cmd_wait, "answered": cmd_answered, "after-pr": cmd_after_pr, "gates": cmd_gates,
+          "check": cmd_check, "found": cmd_found, "slot": cmd_slot, "reap": cmd_reap,
+          "tidy": cmd_tidy}[a.cmd]
+    try:
+        return fn(a)
+    except Fail as e:
+        print(f"anchor-beads: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

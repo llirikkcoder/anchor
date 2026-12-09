@@ -289,6 +289,31 @@ word=$([ "$status" = "done" ] && echo "СДЕЛАНО" || echo "НЕ СДЕЛА�
 note=$(printf '%s: %s\nВетки: %s\nPR: %s' "$word" "$summary" "${branches[*]}" "${pr_lines[*]-}")
 bd comments add "$anchor" "$note" >/dev/null || die "итог в якорь $anchor не записался"
 
+# Стопка PR: тема поверх чужой ветки сливается только после неё. Порядок держит
+# гейт gh:pr в трекере (закроется сам на `anchor-beads check`), а не строка в
+# описании PR; anchor-merge с открытым гейтом не сольёт. Не вышло — не беда.
+# Гейт gh:pr хранит только номер, а `bd gate check` ищет PR в репозитории, из
+# которого запущен: трекер и PR должны быть в одном репозитории, иначе гейт
+# проверит чужой PR с тем же номером.
+if [ "$status" = "done" ] && [ "$base" != main ] && [ "$base" != master ]; then
+  tracker=$(bd where 2>/dev/null | head -1)
+  tracker_repo=$(cd "$(dirname "$tracker")" 2>/dev/null && pwd -P)
+  for t in "${trees[@]}"; do
+    is_github "$t" || continue
+    tree_repo=$(cd "$(dirname "$(git -C "$t" rev-parse --path-format=absolute --git-common-dir)")" && pwd -P)
+    if [ -z "$tracker_repo" ] || [ "$tracker_repo" != "$tree_repo" ]; then
+      echo "гейт стопки не ставлю: трекер ($tracker_repo) не в репозитории PR ($tree_repo) — порядок слияния держи описанием PR"
+      continue
+    fi
+    bpr=$(gh pr list -R "$(slug_of "$t")" --head "$base" --state open --json number -q '.[0].number' 2>/dev/null)
+    [ -n "$bpr" ] || continue
+    "$(dirname "$0")/anchor-beads" gates "$anchor" 2>/dev/null | grep -q "gh:pr $bpr " && continue
+    "$(dirname "$0")/anchor-beads" after-pr "$anchor" "$bpr" >/dev/null 2>&1 \
+      && echo "гейт: $anchor ждёт слияния PR #$bpr (ветка $base)" \
+      || echo "гейт на PR #$bpr не завёлся — порядок слияния держи по описанию PR" >&2
+  done
+fi
+
 # --- Маркер и телеметрия --------------------------------------------------------
 at=$(now)
 now_epoch=$(date +%s)
