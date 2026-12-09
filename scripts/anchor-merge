@@ -77,6 +77,7 @@ import tempfile
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOME = os.path.expanduser("~")
 HEAVY = getenv("ANCHOR_HEAVY", os.path.join(HERE, "heavy"))
+BEADS = os.path.join(HERE, "anchor-beads")
 LOCK = getenv("ANCHOR_MERGE_LOCK", os.path.join(HOME, ".anchor", "merge.lock"))
 LOGS = getenv("ANCHOR_MERGE_LOGS", os.path.join(HOME, ".anchor", "merge-logs"))
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -191,6 +192,23 @@ def check_gates(it: dict, trees: dict, logdir: str) -> list:
     return report
 
 
+def beads_gate_and_slot(anchor: str, result: dict) -> None:
+    """Открытый гейт на якоре — стоп. Слот занят — стоп. bd недоступен — предупредить и идти дальше."""
+    r = subprocess.run([BEADS, "gates", anchor], capture_output=True, text=True)
+    if r.returncode == 1:
+        raise Stop(f"у якоря {anchor} открытые гейты — сливать рано:\n{r.stdout.strip()}")
+    if r.returncode != 0:
+        say(f"  гейты якоря не проверить ({(r.stderr or r.stdout).strip()[:200]}) — иду дальше")
+        return
+    r = subprocess.run([BEADS, "slot", "acquire", anchor], capture_output=True, text=True)
+    if r.returncode == 3:
+        raise Stop(r.stderr.strip() or "слот слияния занят")
+    if r.returncode != 0:
+        say(f"  слот слияния не взять ({(r.stderr or r.stdout).strip()[:200]}) — иду дальше")
+        return
+    result["slot"] = True
+
+
 def main() -> None:
     a = parse_args(sys.argv[1:])
     os.makedirs(os.path.dirname(LOCK), exist_ok=True)
@@ -244,6 +262,10 @@ def main() -> None:
             say(f"ИТОГ {a['anchor']}: ПРОВЕРЕНО, не сливал (--check-only)")
             return
 
+        # Гейты якоря (ждёт человека, ждёт слияния другого PR) и слот слияния
+        # проекта: воркеры сливают свои PR сами, слот разводит их с этим прогоном.
+        beads_gate_and_slot(a["anchor"], result)
+
         for it in items:
             run("git", "-C", it["repo"], "fetch", "-q", "origin")
             if run("git", "-C", it["repo"], "rev-parse", f"origin/{it['base']}") != it["base_sha"]:
@@ -282,6 +304,8 @@ def main() -> None:
         say(f"ИТОГ {a['anchor']}: {word}")
         result["error"] = str(e)
     finally:
+        if result.get("slot"):
+            subprocess.run([BEADS, "slot", "release", a["anchor"]], capture_output=True, text=True)
         for it in items:
             if it.get("tree") and os.path.isdir(it["tree"]):
                 subprocess.run(["git", "-C", it["repo"], "worktree", "remove", "--force", it["tree"]],
