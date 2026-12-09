@@ -82,6 +82,10 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 # Codex и agy плагинов Claude не видят — им каталог добавляет запускатель.
 BIN = os.path.join(os.path.dirname(HERE), "bin")
 PLUGINS_OFF = ["chrome-devtools-mcp@claude-plugins-official", "telegram@claude-plugins-official"]
+# Память claude-mem (решение Кирилла 08.12.2026, docs/claude-mem-pilot.md): Claude-воркеру — включена,
+# если плагин установлен; деревьям HAQ — выключена всегда, даже при глобальном включении.
+CLAUDE_MEM = "claude-mem@thedotmack"
+NO_MEM_RE = re.compile(r"(^|/)(haq-ai-concept|haq-wt)(/|$)")
 
 
 class Fail(Exception):
@@ -401,6 +405,29 @@ def worker_env(t: dict) -> dict:
     return env
 
 
+def claude_mem_installed() -> bool:
+    try:
+        with open(os.path.join(HOME, ".claude", "plugins", "installed_plugins.json")) as f:
+            return CLAUDE_MEM in (json.load(f).get("plugins") or {})
+    except Exception:
+        return False
+
+
+def claude_mem_state(t: dict, tree: str):
+    """True — включить, False — выключить (HAQ), None — не трогать.
+
+    То же, что `claude plugin install … --scope local`: запись в enabledPlugins
+    локальных настроек дерева. Локальное false перекрывает глобальное true.
+    """
+    paths = [tree] + [os.path.abspath(tr.get("path", "")) for tr in t["trees"]] + \
+            [os.path.abspath(tr.get("repo", "")) for tr in t["trees"]]
+    if any(NO_MEM_RE.search(p) for p in paths if p):
+        return False
+    if getenv("ANCHOR_CLAUDE_MEM", "1") == "0" or not claude_mem_installed():
+        return None
+    return True
+
+
 def write_settings(t: dict, tree: str) -> None:
     """Локальные настройки дерева — ДО старта: читаются при запуске сессии."""
     d = os.path.join(tree, ".claude")
@@ -415,6 +442,9 @@ def write_settings(t: dict, tree: str) -> None:
     plugins = cfg.setdefault("enabledPlugins", {})
     for name in t.get("disable_plugins", PLUGINS_OFF):
         plugins[name] = False
+    mem = claude_mem_state(t, tree)
+    if mem is not None:
+        plugins[CLAUDE_MEM] = mem
     cfg["enableAllProjectMcpServers"] = False
     cfg["enabledMcpjsonServers"] = t.get("mcp_servers", [])
     extra = [os.path.abspath(tr["path"]) for tr in t["trees"][1:]]
