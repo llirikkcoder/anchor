@@ -16,6 +16,15 @@
 
 set -u
 
+# Источник старта (startup | resume | clear | compact) — из JSON хука на stdin.
+# Руками из терминала stdin пуст или это tty: тогда считаем startup.
+hook_source=startup
+if [ ! -t 0 ]; then
+  hook_source=$(python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("source") or "startup")
+except Exception: print("startup")' 2>/dev/null || echo startup)
+fi
+
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
 
 # Всё общее для темы живёт в ОСНОВНОМ дереве репозитория, а работа идёт в
@@ -102,6 +111,19 @@ if [ -n "$here" ] && [ "$here" = "$root" ] && command -v herdr >/dev/null 2>&1; 
   if [ -n "$reqs" ]; then
     printf '\n📨 Запросы воркеров ждут решения — anchor-requests show|accept|reject <id>:\n%s\n' "$reqs"
   fi
+fi
+
+# --- Подхват живых воркеров после перезапуска оркестратора -----------------
+# Новая сессия (startup, resume, clear) теряет фоновые ожидания worker-done
+# --wait, а новая панель — ещё и имя оркестратора. anchor-status --adopt
+# называет своих и осиротевших воркеров: кто сдал без тебя (маркер уже
+# лежит — ожидание его не увидит), на ком ждать заново, как вернуть имя.
+# После сжатия контекста (compact) фоновые ожидания живы — там молчим.
+# Скрипт только читает; --brief молчит, если подхватывать нечего.
+if [ -n "$here" ] && [ "$here" = "$root" ] && command -v herdr >/dev/null 2>&1 \
+   && [ "${hook_source:-startup}" != "compact" ]; then
+  adopt=$("$(dirname "$0")/../scripts/anchor-status" --adopt --brief 2>/dev/null)
+  [ -n "$adopt" ] && printf '\n%s\n' "$adopt"
 fi
 
 command -v bd >/dev/null 2>&1 || exit 0

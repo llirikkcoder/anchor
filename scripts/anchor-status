@@ -29,6 +29,10 @@ anchor-status — одна таблица вместо трёх источник
                                   панелей herdr — панель, тикет, статус, мяч (waits:<кто>),
                                   жива ли панель; для карточек без панели — id сессии и
                                   команда --resume. --beads-dir ПУТЬ, --json. Слэш: /anchor-workers
+         anchor-status --adopt   после перезапуска оркестратора: живые воркеры — свои и
+                                  осиротевшие (их оркестратора нет в herdr), кто сдал без тебя
+                                  (маркер прочитан), на ком поставить ожидание заново, как
+                                  вернуть себе имя; --brief молчит, если нечего, --json
          anchor-status --mark     единственное, что пишет: оставить на якорях слитых PR
                                   след «PR #N слит …, осталось: …» (merge-trace --sweep).
                                   Ловит слияние человеком на GitHub; повтор дублей не даёт.
@@ -253,7 +257,9 @@ def started_records():
         trees = rec.get("trees") or []
         t0 = trees[0] if trees and isinstance(trees[0], dict) else {}
         res[rec["anchor"]] = {"name": rec.get("name") or "", "tree": t0.get("path", ""),
-                              "branch": t0.get("branch", ""), "repo": t0.get("repo", "")}
+                              "branch": t0.get("branch", ""), "repo": t0.get("repo", ""),
+                              "orchestrator": rec.get("orchestrator") or "",
+                              "kind": rec.get("kind") or "claude"}
     return res
 
 
@@ -486,7 +492,162 @@ def workers_main(repo):
     return 0
 
 
+# --- Подхват после перезапуска оркестратора (--adopt) ---------------------------
+#
+# ЗАЧЕМ (09.12.2026, по образцу Gas City: «после перезапуска оркестратор
+# подхватывает живые сессии, а не порождает новые»). Перезапуск или новая
+# сессия оркестратора теряет три вещи: фоновые ожидания `worker-done --wait`,
+# цикл обхода и, если панель новая, своё имя, по которому воркеры ему пишут.
+# Воркеры при этом живы и работают. Кто сдал, пока оркестратора не было, не
+# разбудит никого: ожидание `--wait`, поставленное заново, ждёт маркер НОВЕЕ
+# момента постановки и сданного уже не увидит. Поэтому сначала читаем маркер.
+
+PANE_ID_RE = re.compile(r"^w[0-9A-Za-z]+:p[0-9A-Za-z]+$")
+ROLE_ORCH_RE = re.compile(r"Оркестратор — агент herdr «([^»]+)»")
+
+
+def role_orchestrator(tree):
+    """Имя оркестратора из CLAUDE.local.md дерева — то, кому пишет воркер."""
+    try:
+        m = ROLE_ORCH_RE.search((Path(tree) / "CLAUDE.local.md").read_text(encoding="utf-8"))
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def adopt_candidates(panes, started):
+    """Живые воркеры: записи очереди с живой панелью и панели с префиксом воркера."""
+    prefix = getenv("ANCHOR_WORKER_PREFIX", "w-")
+    res, seen = [], set()
+    for anchor, rec in started.items():
+        tree = rec.get("tree", "")
+        p = next((p for p in panes if rec.get("name") and p["name"] == rec["name"]), None) \
+            or next((p for p in panes if tree and p["cwd"] == tree), None)
+        if not p or p["pane"] in seen:
+            continue
+        seen.add(p["pane"])
+        res.append({"anchor": anchor, "name": p["name"] or rec.get("name", ""), "pane": p["pane"],
+                    "status": p["status"], "tree": tree or p["cwd"],
+                    "parent": rec.get("orchestrator", "")})
+    for p in panes:
+        if p["pane"] in seen or not p["name"].startswith(prefix) or not p["cwd"]:
+            continue
+        seen.add(p["pane"])
+        res.append({"anchor": "", "name": p["name"], "pane": p["pane"], "status": p["status"],
+                    "tree": p["cwd"], "parent": ""})
+    for c in res:
+        marker = done_marker(c["tree"]) if c["tree"] else {}
+        c["marker"] = marker
+        c["parent"] = role_orchestrator(c["tree"]) or c["parent"] or tree_parent(c["tree"], marker)
+    return res
+
+
+def adopt_report(cands, panes, me_name, me_pane):
+    """Чистая функция: чьи воркеры мои, чьи осиротели и что сделать с каждым."""
+    alive = {p["name"] for p in panes if p["name"]} | {p["pane"] for p in panes}
+    me = {x for x in (me_name, me_pane) if x}
+    mine, orphans, others = [], {}, 0
+    for c in cands:
+        if c["pane"] == me_pane:
+            continue
+        m = c.get("marker") or {}
+        row = {k: c[k] for k in ("anchor", "name", "pane", "status", "tree", "parent")}
+        if m and c["status"] != "working":
+            row["action"] = "принять"
+            row["done"] = {"status": m.get("status", ""), "at": m.get("at", ""),
+                           "summary": (m.get("summary") or "")[:300],
+                           "prs": m.get("prs") or []}
+        else:
+            row["action"] = "ждать"
+            row["wait"] = f"worker-done --wait {shlex.quote(c['tree'])} --timeout 7200"
+            if m:
+                row["old_marker_at"] = m.get("at", "")
+        if c["parent"] and c["parent"] in me:
+            mine.append(row)
+        elif not c["parent"] or c["parent"] not in alive:
+            orphans.setdefault(c["parent"], []).append(row)
+        else:
+            others += 1
+    rename = ""
+    named = [p for p in orphans if p and not PANE_ID_RE.match(p)]
+    if me_pane and not me_name and len(named) == 1:
+        rename = f"herdr agent rename {me_pane} {shlex.quote(named[0])}"
+    return {"me": me_name or me_pane, "mine": mine, "orphans": orphans,
+            "others": others, "rename": rename}
+
+
+def queue_pending(me, alive):
+    """Темы в очереди, которые некому запустить: свои и тех оркестраторов, кого нет в herdr."""
+    d = HOME / ".anchor" / "queue" / "pending"
+    n = 0
+    for f in (d.glob("*.json") if d.is_dir() else []):
+        try:
+            orch = json.loads(f.read_text(encoding="utf-8")).get("orchestrator") or ""
+        except (OSError, ValueError, AttributeError):
+            orch = ""
+        if orch in me or orch not in alive:
+            n += 1
+    return n
+
+
+def print_adopt(rep, pending, brief=False):
+    orphans = rep["orphans"]
+    if not rep["mine"] and not orphans and not pending:
+        if not brief:
+            print("Подхватывать нечего: своих и осиротевших живых воркеров нет, очередь пуста.")
+        return
+
+    def line(r):
+        head = f"  {r['name'] or '—'} · {r['pane']} · {r['status']} · {r['tree']}"
+        if r["action"] == "принять":
+            d = r["done"]
+            prs = " ".join(d["prs"])
+            return (f"{head}\n    сдал без тебя ({d['status']}, {d['at']}): {d['summary']}"
+                    + (f"\n    {prs}" if prs else ""))
+        old = f" (прошлый маркер {r['old_marker_at']})" if r.get("old_marker_at") else ""
+        return f"{head}{old}\n    в фоне: {r['wait']}"
+
+    print("🔁 Подхват после перезапуска: живые воркеры, ожидания на которых пропали.")
+    if rep["mine"]:
+        print(f"Твои ({rep['me']}):")
+        for r in rep["mine"]:
+            print(line(r))
+    for parent, rows in orphans.items():
+        who = f"«{parent}» — его нет в herdr" if parent else "родитель не записан"
+        print(f"Осиротевшие: оркестратор {who}:")
+        for r in rows:
+            print(line(r))
+    if rep["rename"]:
+        print(f"Это был ты? Верни себе имя, и воркеры снова тебя найдут: {rep['rename']}")
+    elif any(p and PANE_ID_RE.match(p) for p in orphans):
+        print("Воркеры писали панели по id, а id не переименовать. Если подхватываешь их, скажи им, "
+              "кто теперь оркестратор: anchor-mail send <воркер> \"От оркестратора <имя>: "
+              "теперь я твой оркестратор\" --wake")
+    if pending:
+        print(f"В очереди ждут тем: {pending} — запусти в фоне: anchor-queue " + "run --once")
+    if rep["mine"] or orphans:
+        print("Каждое «в фоне» — отдельным фоновым ожиданием; «сдал без тебя» — прочти итог и прими "
+              "сразу. Цикл обхода (sweep_interval_seconds) поставь заново.")
+
+
+def adopt_main():
+    panes = herdr_panes()
+    agents = {p["name"]: {"pane": p["pane"]} for p in panes if p["name"]}
+    me_pane = os.environ.get("HERDR_PANE_ID", "")
+    rep = adopt_report(adopt_candidates(panes, started_records()), panes,
+                       my_name(agents), me_pane)
+    if "--json" in sys.argv:
+        print(json.dumps(rep, ensure_ascii=False, indent=1))
+    else:
+        alive = {p["name"] for p in panes if p["name"]} | {p["pane"] for p in panes}
+        me = {x for x in (rep["me"], me_pane) if x}
+        print_adopt(rep, queue_pending(me, alive), brief="--brief" in sys.argv)
+    return 0
+
+
 def main():
+    if "--adopt" in sys.argv:
+        sys.exit(adopt_main())
     repo = Path.cwd()
     if "--workers" in sys.argv:
         sys.exit(workers_main(repo))
