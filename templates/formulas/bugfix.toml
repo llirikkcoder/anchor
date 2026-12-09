@@ -1,0 +1,52 @@
+# Пример формулы anchor-formula: баг по тикету.
+# Скопируй в <репозиторий>/.anchor/formulas/ или ~/.anchor/formulas/ и правь под себя:
+# одноимённая формула там перекрывает эту.
+description = "Баг по тикету: воспроизвести тестом, починить, сдать"
+
+# Ключи верхнего уровня (description, prompt) — до первой [таблицы]:
+# после неё TOML отнесёт их к таблице.
+prompt = """
+Тикет {ticket}: {what}. Якорь {anchor} — bd show {anchor}.
+Чини только это; соседнее, что заметишь, — строкой в итог, не правкой.
+"""
+
+[vars.ticket]
+help = "код тикета, например AS-2900"
+required = true
+
+[vars.what]
+help = "суть бага в 3–6 словах, для вкладки и ветки"
+required = true
+
+[vars.repo]
+help = "основное дерево репозитория"
+default = "{repo_root}"
+
+[vars.wt]
+help = "каталог деревьев тем"
+default = "{repo_parent}/wt"
+
+[topic]
+label = "{ticket} {what}"
+trees = [
+  { repo = "{repo}", branch = "fix/{ticket}-{anchor_slug}", path = "{wt}/{ticket}-{anchor_slug}", base = "main" },
+]
+
+[[steps]]
+id = "repro"
+title = "Воспроизвести баг падающим тестом на синтетике"
+
+[[steps]]
+id = "fix"
+title = "Починить; новый тест зелёный"
+needs = ["repro"]
+
+[[steps]]
+id = "check"
+title = "Весь набор — через heavy; сверить git diff --stat origin/main...HEAD с постановкой"
+needs = ["fix"]
+
+[[steps]]
+id = "done"
+title = "Сдать worker-done с тем, что сделано и чем проверено"
+needs = ["check"]

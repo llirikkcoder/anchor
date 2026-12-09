@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""
+anchor-formula — повторяемая работа шаблоном: TOML с переменными и шагами
+разворачивается в обычную тему для anchor-queue.
+
+ЗАЧЕМ (09.12.2026, по образцу формул Gas City). Темы одного вида — баг по
+тикету, перепроверка на стенде, ревью PR — оркестратор каждый раз собирал
+руками: JSON темы, постановку, хвост «как сдавать». Шаги и проверки при этом
+переписывались своими словами и однажды терялись. Формула держит вид работы
+один раз; разворачивает её одна команда, а очередь и проверки остаются те же.
+
+  anchor-formula list                 какие формулы есть и откуда (верхние перекрывают)
+  anchor-formula show <имя>           описание, переменные, шаги
+  anchor-formula apply <имя> --anchor <id якоря> [--var ключ=значение ...]
+                 [--repo <основное дерево>] [--out <файл.json>]
+        развернуть: печатает путь к JSON темы. Дальше как с рукописной темой —
+        `anchor-queue plan <файл>` (сухой прогон), `anchor-queue add <файл>`.
+
+Где ищутся формулы (первая по имени побеждает):
+  ANCHOR_FORMULAS_DIR · <репозиторий>/.anchor/formulas · ~/.anchor/formulas ·
+  templates/formulas плагина (пример — bugfix.toml)
+
+Формула (<имя>.toml):
+  description = "…"
+  [vars.<ключ>]  help, required = true | default = "…" (может ссылаться на {другие})
+  [topic]        поля темы anchor-queue: label, name, trees, kind, links, …
+  prompt = <многострочная строка TOML>   постановка
+  [[steps]]      id, title, needs = ["<id>"] — уходят в постановку списком по порядку
+Подстановка — {ключ}; литеральная скобка — {{ и }}. Встроенные ключи: anchor,
+anchor_slug (точки → дефисы), date, repo_root, repo_parent, home. Не хватает
+переменной — ошибка, а не пустое место в постановке.
+
+Чего здесь нет (в отличие от Gas City): формула не заводит bead'ы в трекере и
+не держит связи needs между ними — шаги живут в постановке одного воркера.
+"""
+
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from anchor_settings import getenv  # noqa: E402
+TOKEN = re.compile(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class Fail(Exception):
+    pass
+
+
+def repo_root(given: str = "") -> str:
+    base = given or os.getcwd()
+    try:
+        common = subprocess.run(["git", "-C", base, "rev-parse", "--path-format=absolute",
+                                 "--git-common-dir"], capture_output=True, text=True,
+                                timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        common = ""
+    # Основное дерево, а не worktree: формулу зовёт оркестратор, темы растут из main.
+    return str(Path(common).parent) if common else os.path.realpath(base)
+
+
+def search_dirs(repo: str):
+    dirs = [Path(p) for p in getenv("ANCHOR_FORMULAS_DIR", "").split(os.pathsep) if p]
+    dirs += [Path(repo) / ".anchor" / "formulas", Path.home() / ".anchor" / "formulas",
+             HERE.parent / "templates" / "formulas"]
+    return dirs
+
+
+def find_all(repo: str):
+    """{имя: [путь, …]} — первый путь действует, остальные перекрыты."""
+    res = {}
+    for d in search_dirs(repo):
+        for f in sorted(d.glob("*.toml")) if d.is_dir() else []:
+            res.setdefault(f.stem, []).append(f)
+    return res
+
+
+def load(name: str, repo: str) -> dict:
+    paths = find_all(repo).get(name)
+    if not paths:
+        raise Fail(f"формулы «{name}» нет — anchor-formula list")
+    try:
+        f = tomllib.loads(paths[0].read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise Fail(f"{paths[0]}: не TOML ({e})")
+    f["_path"] = str(paths[0])
+    return f
+
+
+def subst(text: str, env: dict, where: str) -> str:
+    missing = []
+
+    def rep(m):
+        if m.group(0) == "{{":
+            return "{"
+        if m.group(0) == "}}":
+            return "}"
+        key = m.group(1)
+        if key not in env:
+            missing.append(key)
+            return m.group(0)
+        return str(env[key])
+
+    out = TOKEN.sub(rep, text)
+    if missing:
+        raise Fail(f"{where}: нет переменной {', '.join(sorted(set(missing)))}")
+    return out
+
+
+def deep(v, env, where):
+    if isinstance(v, str):
+        return subst(v, env, where)
+    if isinstance(v, list):
+        return [deep(x, env, where) for x in v]
+    if isinstance(v, dict):
+        return {k: deep(x, env, f"{where}.{k}") for k, x in v.items()}
+    return v
+
+
+def resolve_vars(formula: dict, anchor: str, given: dict, repo: str) -> dict:
+    env = {"anchor": anchor, "anchor_slug": anchor.replace(".", "-"),
+           "date": datetime.date.today().isoformat(), "repo_root": repo,
+           "repo_parent": str(Path(repo).parent), "home": str(Path.home())}
+    spec = formula.get("vars") or {}
+    unknown = sorted(set(given) - set(spec))
+    if unknown:
+        raise Fail(f"формула не знает переменных: {', '.join(unknown)} — anchor-formula show")
+    spec = {k: (v if isinstance(v, dict) else {"default": v}) for k, v in spec.items()}
+    missing = []
+    for key, v in spec.items():
+        extra = sorted(set(v) - {"help", "required", "default"})
+        if extra:
+            raise Fail(f"vars.{key}: лишний ключ {', '.join(extra)} — ключи верхнего уровня "
+                       f"(prompt, description) пиши до первой [таблицы], иначе TOML отнесёт их к ней")
+        if key not in given and "default" not in v and v.get("required", True):
+            missing.append(f"{key} ({v.get('help', 'без описания')})")
+    if missing:
+        raise Fail("не заданы: " + "; ".join(missing) + " — --var ключ=значение")
+    for key, v in spec.items():
+        if key in given:
+            env[key] = given[key]
+        elif "default" in v:
+            env[key] = subst(str(v["default"]), env, f"vars.{key}")
+    return env
+
+
+def order_steps(steps):
+    """Шаги по порядку needs; при равенстве — как записаны. Цикл и чужой id — ошибка."""
+    ids = [s.get("id") for s in steps]
+    if any(not i for i in ids) or len(set(ids)) != len(ids):
+        raise Fail("steps: у каждого шага нужен свой id")
+    for s in steps:
+        for n in s.get("needs") or []:
+            if n not in ids:
+                raise Fail(f"steps.{s['id']}: needs «{n}» — такого шага нет")
+    done, out = set(), []
+    while len(out) < len(steps):
+        ready = [s for s in steps if s["id"] not in done
+                 and all(n in done for n in s.get("needs") or [])]
+        if not ready:
+            raise Fail("steps: needs замыкаются в круг")
+        out.append(ready[0])
+        done.add(ready[0]["id"])
+    return out
+
+
+def render(formula: dict, env: dict) -> dict:
+    raw = dict(formula.get("topic") or {})
+    # prompt, записанный после [topic], по правилам TOML попадает в таблицу темы —
+    # берём его и оттуда, иначе постановка молча пропадёт.
+    raw_prompt = formula.get("prompt") or raw.pop("prompt", "")
+    topic = deep(raw, env, "topic")
+    prompt = subst(raw_prompt or "", env, "prompt").strip()
+    steps = order_steps(formula.get("steps") or [])
+    if steps:
+        lines = ["Шаги — по порядку; «после» — что должно быть готово до шага:"]
+        for i, s in enumerate(steps, 1):
+            needs = s.get("needs") or []
+            title = subst(s.get("title") or s["id"], env, f"steps.{s['id']}")
+            lines.append(f"{i}. [{s['id']}] {title}" + (f" (после: {', '.join(needs)})" if needs else ""))
+        prompt = (prompt + "\n\n" if prompt else "") + "\n".join(lines)
+    if not prompt:
+        raise Fail("формула без prompt и без steps — воркеру нечего делать")
+    topic["anchor"] = env["anchor"]
+    topic["prompt"] = prompt
+    topic.pop("prompt_file", None)
+    topic["formula"] = formula.get("_name", "")
+    return topic
+
+
+def validate(path: Path) -> None:
+    """Та же проверка, что у anchor-queue add: схема одна, второй не заводим."""
+    sys.path.insert(0, str(HERE))
+    loader = importlib.machinery.SourceFileLoader("anchor_queue", str(HERE / "anchor-queue"))
+    spec = importlib.util.spec_from_loader("anchor_queue", loader)
+    q = importlib.util.module_from_spec(spec)
+    loader.exec_module(q)
+    try:
+        q.load_topic(str(path))
+    except q.Fail as e:
+        raise Fail(f"тема не прошла проверку anchor-queue: {e}")
+
+
+def parse_args(a):
+    opts = {"vars": {}}
+    i = 0
+    while i < len(a):
+        k = a[i]
+        if k in ("--anchor", "--repo", "--out") and i + 1 < len(a):
+            opts[k[2:]] = a[i + 1]
+            i += 2
+        elif k == "--var" and i + 1 < len(a) and "=" in a[i + 1]:
+            key, val = a[i + 1].split("=", 1)
+            opts["vars"][key.strip()] = val
+            i += 2
+        else:
+            raise Fail(f"непонятный аргумент: {k}")
+    return opts
+
+
+def cmd_list(repo):
+    found = find_all(repo)
+    if not found:
+        print("формул нет. Где ищутся: " + " · ".join(str(d) for d in search_dirs(repo)))
+        return
+    for name, paths in sorted(found.items()):
+        try:
+            desc = tomllib.loads(paths[0].read_text(encoding="utf-8")).get("description", "")
+        except (OSError, tomllib.TOMLDecodeError):
+            desc = "(не читается)"
+        shadow = f"  перекрывает: {', '.join(str(p) for p in paths[1:])}" if paths[1:] else ""
+        print(f"{name:16} {desc}\n{'':16} {paths[0]}{shadow}")
+
+
+def cmd_show(name, repo):
+    f = load(name, repo)
+    print(f"{name} — {f.get('description', '')}\n{f['_path']}\nпеременные:")
+    for key, v in (f.get("vars") or {}).items():
+        v = v if isinstance(v, dict) else {"default": v}
+        how = f"по умолчанию {v['default']!r}" if "default" in v else \
+              ("обязательна" if v.get("required", True) else "необязательна")
+        print(f"  {key:12} {how} — {v.get('help', '')}")
+    steps = f.get("steps") or []
+    if steps:
+        print("шаги:")
+        for s in order_steps(steps):
+            needs = s.get("needs") or []
+            print(f"  [{s['id']}] {s.get('title', '')}" + (f" (после: {', '.join(needs)})" if needs else ""))
+
+
+def cmd_apply(name, args):
+    o = parse_args(args)
+    if not o.get("anchor"):
+        raise Fail("нужен --anchor <id якоря>")
+    repo = repo_root(o.get("repo", ""))
+    f = load(name, repo)
+    f["_name"] = name
+    topic = render(f, resolve_vars(f, o["anchor"], o["vars"], repo))
+    out = Path(o["out"]) if o.get("out") else \
+        Path.home() / ".anchor" / "formulas" / "out" / f"{o['anchor']}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(topic, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    try:
+        validate(out)
+    except Fail:
+        out.unlink(missing_ok=True)
+        raise
+    print(out)
+
+
+def main() -> int:
+    a = sys.argv[1:]
+    try:
+        if a[:1] == ["list"]:
+            cmd_list(repo_root())
+        elif a[:1] == ["show"] and len(a) == 2:
+            cmd_show(a[1], repo_root())
+        elif a[:1] == ["apply"] and len(a) >= 2:
+            cmd_apply(a[1], a[2:])
+        else:
+            print(__doc__.strip())
+            return 0 if a[:1] in ([], ["-h"], ["--help"]) else 2
+    except Fail as e:
+        print(f"anchor-formula: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
