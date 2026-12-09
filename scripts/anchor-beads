@@ -13,7 +13,9 @@ Anchor держал в bd только список задач с метками
   anchor-beads wait <id> <кто> "<причина>"   гейт human на задаче + метка waits:<кто>
   anchor-beads answered <id> [<кто>] [--reason "…"]
                                              снять гейты human (только этого <кто>) и метку
-  anchor-beads after-pr <id> <номер PR>      гейт gh:pr: задача ждёт слияния этого PR
+  anchor-beads after-pr <id> <номер PR>      гейт gh:pr: задача ждёт слияния этого PR.
+                                             Только номер: PR ищется в репозитории, откуда
+                                             зовут check, — трекер и PR в одном репозитории
   anchor-beads gates <id>                    открытые гейты задачи; код 1, если они есть
   anchor-beads check [--dry-run]             bd gate check: закрыть гейты, чьё условие
                                              выполнено (PR слит, таймер истёк). Звать из
