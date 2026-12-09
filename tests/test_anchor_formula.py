@@ -108,11 +108,13 @@ class FormulaTest(unittest.TestCase):
         self.assertEqual(t['trees'][0]['branch'], f'fix/AS-7-{root}')
         self.assertIn(f'bd ready --mol {root}', t['prompt'])
         self.assertIn('Воспроизвести AS-7', t['prompt'])
+        self.assertEqual(t['format'], 1)
+        self.assertIn('.anchor/specs.md', t['prompt'])
         # Шаги — задачи трекера; первая готовая — repro.
         ready = self.bd('ready', '--mol', root)
         titles = [s['issue']['title'] for s in ready['steps']
                   if s['issue']['issue_type'] != 'molecule' and s['parallel_info']['is_ready']]
-        self.assertEqual(titles, ['Воспроизвести AS-7 падающим тестом на синтетике'])
+        self.assertEqual(titles, ['Воспроизвести AS-7 падающим сценарием на синтетике'])
 
     def test_root_stays_open_until_acceptance(self):
         """Якорь закрывает приёмка: после шага «сдать» корень открыт, после «принять» — закрыт."""

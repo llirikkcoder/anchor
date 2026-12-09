@@ -59,6 +59,7 @@ anchor-status — одна таблица вместо трёх источник
 """
 
 from anchor_settings import getenv
+import anchor_formats
 import json
 import os
 import re
@@ -124,7 +125,10 @@ def done_marker(path):
     """Маркер worker-done в дереве; пустой словарь, если его нет или он битый."""
     try:
         d = json.loads((Path(path) / ".anchor" / "done.json").read_text())
-        return d if isinstance(d, dict) else {}
+        return anchor_formats.upgrade_marker(d) if isinstance(d, dict) else {}
+    except anchor_formats.TooNew as e:
+        print(f"anchor-status: {path}: {e}", file=sys.stderr)
+        return {}
     except (OSError, ValueError):
         return {}
 

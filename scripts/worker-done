@@ -21,12 +21,18 @@
 # --title "<заголовок PR>" (по умолчанию «<якорь>: <заголовок якоря>»),
 # --anchor <id> (по умолчанию — из имени ветки, как у хука старта),
 # --base <ветка> (по умолчанию main),
+# --why "<почему так>" — решения и их причины (в якорь и маркер, рядом с итогом),
 # --skip-gates (не гонять .anchor/gates перед push, если уже проверено).
+# Сценарии: если в дереве есть .anchor/specs.md, worker-done прогоняет
+# anchor-specs check; «сделано» с красными сценариями не сдаётся, отчёт уходит
+# в якорь, пропавшие относительно origin/<base> сценарии названы для приёмки.
 # GitHub (хост origin — github.com): открыть PR, как обычно.
 # Другой хост (GitLab): только push, без gh и MR; сливает оркестратор.
 #
 # Маркер — .anchor/done.json в каждом дереве темы: якорь, ветки, PR, итог,
-# «сделано/не сделано», время. Файл не версионируется: строка в
+# «сделано/не сделано», время, номер формата (anchor_formats.MARKER). Прежний
+# маркер не теряется: перед записью он дописывается строкой в
+# .anchor/done.history.jsonl. Файл не версионируется: строка в
 # info/exclude репозитория, а не в .gitignore — .anchor/ бывает общим
 # (core.md, gates), и пускать туда машинное — значит однажды закоммитить.
 
@@ -34,6 +40,12 @@ set -u
 die() { echo "worker-done: $*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 settings_bin=$(dirname "$0")/anchor-settings
+here=$(dirname "$0")
+# Изменения трекера — в журнал bd (anchor-beads journal), если не выключено.
+case "$(python3 "$settings_bin" --env ANCHOR_EVENTS_JOURNAL --default 1 2>/dev/null)" in
+  0|false|no) ;;
+  *) export BD_EVENTS_JOURNAL=${BD_EVENTS_JOURNAL:-1} ;;
+esac
 
 # --- Ожидание оркестратора ----------------------------------------------------
 # Свежесть — по времени внутри маркера, а не по факту файла. Маркер прошлого
@@ -69,7 +81,7 @@ PY
 fi
 
 # --- Разбор ключей ------------------------------------------------------------
-summary=; status="done"; title=; anchor=; base=main; skip_gates=0
+summary=; status="done"; title=; anchor=; base=main; skip_gates=0; why=
 trees=(); prs=(); review_policies=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -80,6 +92,7 @@ while [ $# -gt 0 ]; do
     --title)    title=${2:?--title без значения}; shift 2 ;;
     --anchor)   anchor=${2:?--anchor без значения}; shift 2 ;;
     --base)     base=${2:?--base без значения}; shift 2 ;;
+    --why)      why=${2:?--why без значения}; shift 2 ;;
     -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*)         die "неизвестный ключ $1" ;;
     *)          [ -z "$summary" ] || die "итог уже задан; лишнее: $1"; summary=$1; shift ;;
@@ -218,6 +231,36 @@ PY
   fi
 fi
 
+# --- Сценарии (.anchor/specs.md) ----------------------------------------------
+# Исполняемая спецификация темы: «сделано» значит «все сценарии зелёные».
+# Отчёт идёт в якорь (переживёт дерево), счёт — в маркер.
+specs_report=; specs_json=
+for t in "${trees[@]}"; do
+  [ -f "$t/.anchor/specs.md" ] || continue
+  git -C "$t" ls-files --error-unmatch .anchor/specs.md >/dev/null 2>&1 \
+    || echo "worker-done: $t/.anchor/specs.md не закоммичен — сценарии часть PR, закоммить" >&2
+  out=$(cd "$t" && "$here/anchor-specs" check .anchor/specs.md --base "origin/$base" --json); rc=$?
+  [ "$rc" -le 1 ] || die "$t: .anchor/specs.md не разобран — anchor-specs check"
+  specs_json=$out
+  specs_report+=$(SJ="$out" python3 - <<'PY'
+import json, os
+d = json.loads(os.environ["SJ"])
+mark = {"passed": "✓", "failed": "✗", "pending": "○"}
+print(f"Сценарии: {d['passed']}/{d['total']} зелёных")
+for r in d["results"]:
+    print(f"  {mark[r['state']]} {r['name']}")
+    for ln in r.get("tail") or []:
+        print(f"      {ln}")
+for n in d["removed"]:
+    print(f"  ⚠ пропал «{n}» — решает приёмка")
+PY
+)
+  if [ "$rc" -ne 0 ] && [ "$status" = "done" ]; then
+    printf '%s\n' "$specs_report" >&2
+    die "$t: не все сценарии зелёные — доделай или сдай с --not-done"
+  fi
+done
+
 # --- push и PR по каждому дереву ------------------------------------------------
 pr_lines=(); branches=()
 tree_index=0
@@ -287,7 +330,24 @@ done
 # переживает сессию.
 word=$([ "$status" = "done" ] && echo "СДЕЛАНО" || echo "НЕ СДЕЛАНО")
 note=$(printf '%s: %s\nВетки: %s\nPR: %s' "$word" "$summary" "${branches[*]}" "${pr_lines[*]-}")
+[ -z "$why" ] || note=$(printf '%s\nПочему: %s' "$note" "$why")
+[ -z "$specs_report" ] || note=$(printf '%s\n%s' "$note" "$specs_report")
 bd comments add "$anchor" "$note" >/dev/null || die "итог в якорь $anchor не записался"
+
+# След сдачи в трекере (bd provenance): PR, коммиты, сессия агента. По нему
+# `anchor-beads trail <якорь>` отвечает «что и откуда сдано», не читая панели.
+# Не вышло — не беда: итог уже в якоре.
+for u in "${pr_lines[@]-}"; do
+  case "$u" in http*) "$here/anchor-beads" record "$anchor" handoff "${u%% *}" --ref-kind pr \
+                        --source worker-done >/dev/null 2>&1 || true ;; esac
+done
+for t in "${trees[@]}"; do
+  "$here/anchor-beads" record "$anchor" commit "$(git -C "$t" rev-parse HEAD)" --ref-kind git-sha \
+    --source worker-done >/dev/null 2>&1 || true
+done
+sess=${CLAUDE_CODE_SESSION_ID:-${CODEX_SESSION_ID:-}}
+[ -z "$sess" ] || "$here/anchor-beads" record "$anchor" handoff "$sess" --ref-kind transcript \
+  --source worker-done >/dev/null 2>&1 || true
 
 # Стопка PR: тема поверх чужой ветки сливается только после неё. Порядок держит
 # гейт gh:pr в трекере (закроется сам на `anchor-beads check`), а не строка в
@@ -323,7 +383,7 @@ for t in "${trees[@]}"; do
   mkdir -p "$t/.anchor"
   ex="$(git -C "$t" rev-parse --path-format=absolute --git-common-dir)/info/exclude"
   mkdir -p "$(dirname "$ex")"
-  for pat in /.anchor/done.json /.anchor/state.json /.anchor/started_at; do
+  for pat in /.anchor/done.json /.anchor/done.history.jsonl /.anchor/state.json /.anchor/started_at; do
     grep -qxF "$pat" "$ex" 2>/dev/null || echo "$pat" >> "$ex"
   done
   duration_sec=""
@@ -362,9 +422,22 @@ PY
   GATES="$gates_status" DURATION="$duration_sec" RISK="${risk_level:-normal}" \
   LOCAL_HEAD="$(is_github "$t" || git -C "$t" rev-parse HEAD)" LOCAL_BASE="$base" \
   BRANCHES="$(printf '%s\n' "${branches[@]}")" PRS="$(printf '%s\n' "${pr_lines[@]-}")" \
+  WHY="$why" SPECS="$specs_json" SCRIPTS="$here" \
   python3 - "$t/.anchor/done.json" <<'PY'
 import json, os, sys
 e = os.environ
+sys.path.insert(0, e["SCRIPTS"])
+import anchor_formats
+# Прежний маркер — строкой в историю, а не в никуда: прошлый круг сдачи
+# (вернули на доработку, доп. задание в окне) остаётся читаемым.
+try:
+    prev = open(sys.argv[1], encoding="utf-8").read().strip()
+    if prev:
+        with open(os.path.join(os.path.dirname(sys.argv[1]), "done.history.jsonl"), "a",
+                  encoding="utf-8") as h:
+            h.write(json.dumps(json.loads(prev), ensure_ascii=False) + "\n")
+except (OSError, ValueError):
+    pass
 lines = lambda k: [x for x in e[k].splitlines() if x]
 dur = int(e["DURATION"]) if e.get("DURATION", "").isdigit() else None
 payload = {
@@ -376,7 +449,13 @@ payload = {
     "agent_pane": e.get("HERDR_PANE_ID", ""),
     # Кому сдаётся работа: оркестратор или воркер-родитель (anchor-status --mine).
     "orchestrator": e.get("ANCHOR_PARENT", ""),
+    "format": anchor_formats.MARKER,
 }
+if e.get("WHY"):
+    payload["why"] = e["WHY"]
+if e.get("SPECS"):
+    d = json.loads(e["SPECS"])
+    payload["specs"] = {"passed": d["passed"], "total": d["total"], "removed": d["removed"]}
 if e.get("LOCAL_HEAD"):
     payload["local_heads"] = [e["LOCAL_HEAD"]]
     payload["base"] = os.environ.get("LOCAL_BASE", "main")
@@ -410,7 +489,6 @@ PY
 
 # Состояние тоже закрываем: иначе свод показывал бы «работает» с прошлой
 # отметки рядом с готовым маркером.
-here=$(dirname "$0")
 [ -x "$here/worker-state" ] && (cd "${trees[0]}" && "$here/worker-state" "done" "$word" >/dev/null)
 
 # След слияния: если PR уже слит (воркер слил сам до сдачи), якорь получает

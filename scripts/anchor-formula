@@ -49,6 +49,8 @@ import tomllib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import anchor_formats  # noqa: E402
 PLUGIN_FORMULAS = HERE.parent / "templates" / "formulas"
 TOKEN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PENDING = "tmp-pending"  # проходит проверку id якоря до того, как молекула разлита
@@ -165,6 +167,7 @@ def make_topic(f: dict, env: dict, root: str) -> dict:
     t = deep(anc, env, "anchor")
     t["anchor"] = root
     t["formula"] = f["formula"]
+    t["format"] = anchor_formats.TOPIC
     if t.get("prompt"):
         t["prompt"] = t["prompt"].strip() + steps_text(f, env, root)
     return t

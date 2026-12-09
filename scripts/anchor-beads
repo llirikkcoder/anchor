@@ -31,6 +31,23 @@ Anchor держал в bd только список задач с метками
                                              (bd reclaim по их id). Без --apply — план
   anchor-beads tidy                          уборка, только чтение: застрявшие в работе,
                                              эпики к закрытию, гейты, метка archived
+  anchor-beads record <id> <вид> <ссылка> [--ref-kind pr|git-sha|branch|transcript|work-id]
+                 [--source <кто пишет>]      след задачи (bd provenance): claim — запуск,
+                                             handoff — сдача, commit, land — слияние.
+                                             Повтор той же записи ничего не добавляет
+  anchor-beads trail <id>                    история задачи из журналов bd: изменения
+                                             (bd history --events) и следы (provenance)
+  anchor-beads journal [status|on|tail] [--since N] [--issue <id>] [--last N]
+                                             журнал изменений трекера (bd events):
+                                             включён ли, включить насовсем, последние записи
+
+Журнал событий трекера (10.12.2026, по модулю Event Sourcing Абдуллина): каждое
+изменение — строка в журнале, который можно перечитать. Anchor включает его
+для своих вызовов bd и для воркеров переменной BD_EVENTS_JOURNAL=1 (настройка
+ANCHOR_EVENTS_JOURNAL, по умолчанию 1), не трогая config.yaml трекера;
+`journal on` пишет его в config.yaml — это правка файла трекера в git, решение
+владельца трекера. Инцидент 09.12 (тест прошёлся по трекеру HAQ) разбирался
+руками; с журналом — `anchor-beads journal tail --since <seq до запуска>`.
 
 Голый `bd reclaim` не звать никогда. Аренда, которую даёт `bd update --claim`,
 живёт 5 минут, а воркеры её не продлевают: голый reclaim снимает всех живых
@@ -41,6 +58,7 @@ Anchor держал в bd только список задач с метками
 """
 
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -49,6 +67,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 TIMEOUT = 60
+sys.path.insert(0, str(HERE))
+from anchor_settings import getenv  # noqa: E402
+
+# Свои изменения трекера Anchor пишет в журнал bd (bd events), даже если в
+# config.yaml трекера он выключен. Отключить — ANCHOR_EVENTS_JOURNAL=0.
+if str(getenv("ANCHOR_EVENTS_JOURNAL", "1")).strip() not in ("0", "false", "no", ""):
+    os.environ.setdefault("BD_EVENTS_JOURNAL", "1")
 
 
 class Fail(Exception):
@@ -295,6 +320,98 @@ def cmd_tidy(a):
     return 0
 
 
+REF_KINDS = ("pr", "git-sha", "branch", "transcript", "work-id")
+KINDS = ("cut", "claim", "suspend", "resume", "handoff", "commit", "land", "used")
+
+
+def cmd_record(a):
+    if a.kind not in KINDS:
+        raise Fail(f"вид {a.kind}: бывает {', '.join(KINDS)}")
+    if a.ref_kind and a.ref_kind not in REF_KINDS:
+        raise Fail(f"--ref-kind {a.ref_kind}: бывает {', '.join(REF_KINDS)}")
+    args = ["provenance", "record", "--issue", a.id, "--kind", a.kind, "--source", a.source,
+            "--ref", a.ref]
+    if a.ref_kind:
+        args += ["--ref-kind", a.ref_kind]
+    if os.environ.get("HERDR_PANE_ID"):
+        args += ["--actor", os.environ["HERDR_PANE_ID"]]
+    bd(*args)
+    print(f"{a.id}: {a.kind} {a.ref}")
+    return 0
+
+
+def utc_fix(ts: str) -> str:
+    """bd 1.3.4 пишет время provenance местным, но с «Z» (10.12.2026: +04 —
+    след на 4 часа впереди истории). Время из будущего правим на смещение пояса;
+    когда bd исправят, будущего не станет и правка перестанет срабатывать."""
+    try:
+        t = datetime.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return ts
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if t > now + datetime.timedelta(minutes=1):
+        t -= datetime.datetime.now().astimezone().utcoffset() or datetime.timedelta()
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cmd_trail(a):
+    show(a.id)  # нет задачи — Fail, а не пустая история
+    rows = []
+    hist, _ = bd("history", a.id, "--events", want_json=True, check=False)
+    for e in (hist if isinstance(hist, list) else (hist or {}).get("events") or []):
+        if isinstance(e, dict):
+            rows.append((e.get("created_at") or e.get("timestamp") or "",
+                         f"{e.get('event_type') or e.get('type') or '?'}"
+                         f" · {e.get('actor') or ''} · {e.get('comment') or ''}".rstrip(" ·")))
+    prov, _ = bd("provenance", "log", a.id, want_json=True, check=False)
+    for e in prov or []:
+        rows.append((utc_fix(e.get("created_at", "")), f"след {e.get('kind')} · {e.get('ref_kind') or ''} "
+                                              f"{e.get('ref')} · {e.get('source')}"))
+    if not rows:
+        print(f"{a.id}: в журналах bd записей нет")
+        return 0
+    for at, text in sorted(rows):
+        print(f"{at[:19].replace('T', ' ')}  {text}")
+    return 0
+
+
+def journal_on():
+    out, _ = bd("config", "get", "events-journal", check=False)
+    return out.strip() == "true"
+
+
+def cmd_journal(a):
+    if a.action == "on":
+        bd("config", "set", "events-journal", "true")
+        print("журнал включён в config.yaml трекера — закоммить .beads/config.yaml")
+        return 0
+    if a.action == "status":
+        cfg = journal_on()
+        env = os.environ.get("BD_EVENTS_JOURNAL", "")
+        print(f"config.yaml трекера: {'включён' if cfg else 'выключен'}; "
+              f"вызовы Anchor и воркеров: {'пишут' if env not in ('', '0') else 'не пишут'} "
+              f"(BD_EVENTS_JOURNAL={env or 'не задан'})")
+        out, _ = bd("events", "export", check=False)
+        recs = [ln for ln in out.splitlines() if ln.startswith("{")]
+        if recs:
+            last = json.loads(recs[-1])
+            print(f"записей: {len(recs)}, последняя seq {last.get('seq')} в {last.get('ts')}")
+        else:
+            print("записей нет")
+        return 0
+    out, _ = bd("events", "tail", "--since", str(a.since), check=False) if a.since \
+        else bd("events", "export", check=False)
+    recs = [json.loads(ln) for ln in out.splitlines() if ln.startswith("{")]
+    if a.issue:
+        recs = [r for r in recs if r.get("issue_id") == a.issue]
+    for r in recs[-a.last:] if a.last else recs:
+        i = r.get("issue") or {}
+        what = i.get("status", "") if r.get("op") != "comment" else "комментарий"
+        print(f"{r.get('seq'):>6} {r.get('ts', '')} {r.get('op'):<10} {r.get('issue_id')} "
+              f"{r.get('actor', '')} {what} {i.get('title', '')[:50]}".rstrip())
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="anchor-beads", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -311,10 +428,18 @@ def main(argv=None):
     s.add_argument("holder", nargs="?", default="")
     s = sub.add_parser("reap"); s.add_argument("--apply", action="store_true")
     s = sub.add_parser("tidy"); s.add_argument("--days", type=int, default=14)
+    s = sub.add_parser("record"); s.add_argument("id"); s.add_argument("kind"); s.add_argument("ref")
+    s.add_argument("--ref-kind", default=""); s.add_argument("--source", default="anchor")
+    s = sub.add_parser("trail"); s.add_argument("id")
+    s = sub.add_parser("journal"); s.add_argument("action", nargs="?", default="status",
+                                                  choices=["status", "on", "tail"])
+    s.add_argument("--since", type=int, default=0); s.add_argument("--issue", default="")
+    s.add_argument("--last", type=int, default=30)
     a = p.parse_args(argv)
     fn = {"wait": cmd_wait, "answered": cmd_answered, "after-pr": cmd_after_pr, "gates": cmd_gates,
           "check": cmd_check, "found": cmd_found, "slot": cmd_slot, "reap": cmd_reap,
-          "tidy": cmd_tidy}[a.cmd]
+          "tidy": cmd_tidy, "record": cmd_record, "trail": cmd_trail,
+          "journal": cmd_journal}[a.cmd]
     try:
         return fn(a)
     except Fail as e:
