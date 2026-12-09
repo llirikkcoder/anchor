@@ -287,6 +287,9 @@ def main() -> None:
             # След на якоре: слито ≠ готово, задачу не закрываем (merge-trace).
             subprocess.run([os.path.join(HERE, "merge-trace"), a["anchor"], it["pr"], "--repo", it["slug"]],
                            check=False)
+            # След слияния в трекере (bd provenance) — к claim и handoff темы.
+            subprocess.run([BEADS, "record", a["anchor"], "land", it["url"], "--ref-kind", "pr",
+                            "--source", "anchor-merge"], capture_output=True, text=True, check=False)
             # Ветку не удаляем: имя merged/… говорит, чем кончилось, и работа
             # восстановима. Переименование после слияния PR уже не закрывает.
             if a["rename"]:

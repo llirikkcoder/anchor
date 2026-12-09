@@ -1,0 +1,1 @@
+{"anchor": "tst-abc1", "label": "тема", "prompt": "постановка", "format": 1, "formula": "bugfix", "trees": [{"repo": "{repo}", "branch": "fix/tst-abc1", "path": "{wt}/tst-abc1", "base": "main"}]}

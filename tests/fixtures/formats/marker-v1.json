@@ -1,0 +1,1 @@
+{"anchor": "tst-abc1", "status": "done", "summary": "итог", "branches": ["o/r:feat/tst-abc1"], "prs": ["https://github.com/o/r/pull/1"], "at": "2026-12-10T10:00:00Z", "gates": "passed", "risk": "normal", "duration_sec": 60, "agent_pane": "w1:p2", "orchestrator": "w2:p7", "format": 1, "why": "причина", "specs": {"passed": 2, "total": 2, "removed": []}}

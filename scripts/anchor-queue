@@ -59,6 +59,7 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
 """
 
 from anchor_settings import getenv, policy
+import anchor_formats
 import datetime
 import fcntl
 import json
@@ -126,6 +127,10 @@ def load_topic(path: str) -> dict:
             t = json.load(fh)
     except Exception as e:
         raise Fail(f"{path}: не JSON ({e})")
+    try:
+        t = anchor_formats.upgrade_topic(t)
+    except ValueError as e:
+        raise Fail(f"{path}: {e}")
     # Префикс bd бывает с дефисами (haq-ai-concept-t2cx): bd берёт его из имени каталога.
     if not re.fullmatch(r"[a-z][a-z0-9-]*-[a-z0-9]{3,8}(\.[0-9]+)?", t.get("anchor", "")):
         raise Fail("anchor: нужен id якоря beads")
@@ -155,7 +160,8 @@ def load_topic(path: str) -> dict:
 
 def done_fresh(tree: str) -> bool:
     try:
-        dn = json.load(open(os.path.join(tree, ".anchor", "done.json")))
+        with open(os.path.join(tree, ".anchor", "done.json")) as fh:
+            dn = anchor_formats.upgrade_marker(json.load(fh))
     except Exception:
         return False
     try:
@@ -400,6 +406,12 @@ def worker_env(t: dict) -> dict:
     # находит сданные деревья. Своя переменная, не ANCHOR_ORCHESTRATOR: у воркера,
     # который сам заводит воркеров, та значит «моё имя как оркестратора».
     env["ANCHOR_PARENT"] = t["orchestrator"]
+    # Журнал изменений трекера (bd events): каждое изменение воркера — строка,
+    # которую можно перечитать (anchor-beads journal). Переменная, а не
+    # config.yaml: файл трекера в git остаётся владельцу. Выключить —
+    # ANCHOR_EVENTS_JOURNAL=0.
+    if str(getenv("ANCHOR_EVENTS_JOURNAL", "1")).strip() not in ("0", "false", "no", ""):
+        env["BD_EVENTS_JOURNAL"] = "1"
     # Freeze the configured guard at launch; agy-hook never rereads mutable preference files.
     env.setdefault("ANCHOR_GUARD", GUARD)
     return env
@@ -851,7 +863,22 @@ def start(t: dict) -> str:
     # Промпт — только готовому агенту; иначе он уйдёт в недорисованный экран.
     sh("herdr", "agent", "wait", t["name"], "--until", "idle", "--timeout", "120000")
     sh("herdr", "agent", "prompt", t["name"], prompt_text(t, tree))
+    record_claim(t)
     return tree
+
+
+def record_claim(t: dict) -> None:
+    """След запуска в трекере: якорь взят воркером в ветке (bd provenance).
+    Вместе со следами сдачи (worker-done) и слияния (anchor-merge) это история
+    темы — `anchor-beads trail <якорь>`. Не вышло — запуск не ломаем."""
+    env = {**os.environ, **{k: v for k, v in worker_env(t).items() if k != "ANCHOR_GUARD"}}
+    for tr in t["trees"]:
+        try:
+            subprocess.run([os.path.join(HERE, "anchor-beads"), "record", t["anchor"], "claim",
+                            f"{tr['repo']}#{tr['branch']}", "--ref-kind", "branch", "--source", "anchor-queue"],
+                           env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=90)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 # --- команды ------------------------------------------------------------------------

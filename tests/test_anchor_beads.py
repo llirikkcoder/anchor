@@ -162,6 +162,33 @@ class BeadsTest(unittest.TestCase):
         reclaim = [c for c in calls if c[0] == 'reclaim']
         self.assertEqual(reclaim, [('reclaim', '--label', 'worker:active', '--id', 'tst-2')])
 
+    def test_record_and_trail(self):
+        t = self.new()
+        self.assertEqual(self.beads('record', t, 'handoff', 'https://github.com/o/r/pull/9',
+                                    '--ref-kind', 'pr', '--source', 'worker-done')[0], 0)
+        self.beads('record', t, 'handoff', 'https://github.com/o/r/pull/9', '--ref-kind', 'pr',
+                   '--source', 'worker-done')  # повтор ничего не добавляет
+        self.beads('wait', t, 'kirill', 'вопрос')
+        rc, out = self.beads('trail', t)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count('след handoff · pr https://github.com/o/r/pull/9'), 1)
+        self.assertIn('waits:kirill', out)
+        self.assertEqual(self.beads('record', t, 'merged', 'x')[0], 2)  # вид из списка bd
+        self.assertEqual(self.beads('trail', 'tst-nope')[0], 2)
+
+    def test_journal_written_without_config(self):
+        """Журнал пишется переменной (Anchor ставит её сам), config.yaml не тронут."""
+        self.assertEqual(os.environ.get('BD_EVENTS_JOURNAL'), '1')
+        t = self.new('журналируемая')
+        rc, out = self.beads('journal', 'tail', '--issue', t)
+        self.assertEqual(rc, 0)
+        self.assertIn('create', out)
+        self.assertIn('журналируемая', out)
+        self.assertFalse(B.journal_on())
+        rc, out = self.beads('journal')
+        self.assertIn('config.yaml трекера: выключен', out)
+        self.assertIn('пишут', out)
+
     def test_tidy_reads_only(self):
         rc, out = self.beads('tidy')
         self.assertEqual(rc, 0)

@@ -28,6 +28,7 @@ if a[0] == 'show': print(json.dumps({'title': 'Delivery', 'status': 'open', 'lab
 elif a[:2] == ['comments', 'add']: d['comments'].append({'text': a[3]})
 elif a[0] == 'comments': print(json.dumps(d['comments']))
 elif a[:2] == ['label', 'add']: d['labels'].append(a[3])
+elif a[:2] == ['provenance', 'record']: d.setdefault('prov', []).append(a[2:])
 else: sys.exit('unexpected bd arguments: ' + repr(a))
 p.write_text(json.dumps(d))
 ''')
@@ -108,6 +109,50 @@ elif sys.argv[1:3] == ['pr', 'view']:
         self.assertEqual((metrics['gates'], metrics['risk'], metrics['prs']), ('passed', 'high', []))
         self.assertIn('СДЕЛАНО:', self.beads()['comments'][0]['text'])
         self.assertFalse((self.root / 'gh.log').exists())
+
+    def specs(self, check_b):
+        (self.tree / '.anchor/specs.md').write_text(
+            '# Спецификация: доставка\n'
+            '## сервис выкладывается\nДано: ветка темы\nКогда: worker-done\n'
+            'Тогда: файл сервиса на месте\nПроверка: test -f deploy/service\n'
+            f'## второй сценарий\nКогда: проверка\nТогда: итог\nПроверка: {check_b}\n')
+        self.commit('specs')
+
+    def test_red_specs_block_done_before_push(self):
+        self.origin('git@gitlab.example:group/repo.git')
+        self.specs('false')
+        r = self.done(ok=False)
+        self.assertIn('не все сценарии зелёные', r.stderr)
+        self.assertIn('✗ второй сценарий', r.stderr)
+        self.assertFalse((self.tree / '.anchor/done.json').exists())
+        self.assertNotIn('feat/test-123', self.run_cmd('git', '--git-dir', str(self.remote), 'branch').stdout)
+
+    def test_not_done_reports_specs_progress(self):
+        self.origin('git@gitlab.example:group/repo.git')
+        self.specs('false')
+        self.done('--not-done')
+        self.assertEqual(self.marker()['specs'], {'passed': 1, 'total': 2, 'removed': []})
+        self.assertIn('Сценарии: 1/2 зелёных', self.beads()['comments'][0]['text'])
+
+    def test_green_specs_why_history_format_and_provenance(self):
+        self.origin('git@gitlab.example:group/repo.git')
+        self.specs('true')
+        self.done('--why', 'гейт вместо метки: bd ready его видит')
+        first = self.marker()
+        self.assertEqual((first['format'], first['specs']['passed'], first['why']),
+                         (1, 2, 'гейт вместо метки: bd ready его видит'))
+        text = self.beads()['comments'][0]['text']
+        self.assertIn('Почему: гейт вместо метки', text)
+        self.assertIn('✓ сервис выкладывается', text)
+        prov = self.beads()['prov']
+        self.assertIn(['--issue', 'test-123', '--kind', 'commit', '--source', 'worker-done',
+                       '--ref', self.git('rev-parse', 'HEAD').strip(), '--ref-kind', 'git-sha'],
+                      [p[:10] for p in prov])
+        self.done('--not-done')  # второй круг: прежний маркер — в историю
+        hist = (self.tree / '.anchor/done.history.jsonl').read_text().splitlines()
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(json.loads(hist[0])['status'], 'done')
+        self.assertEqual(self.marker()['status'], 'not_done')
 
     def test_non_github_https_and_ssh_urls_skip_gh(self):
         for url in ('https://github.com.evil.invalid/a/b.git', 'ssh://git@gitlab.example:2222/a/b.git'):
