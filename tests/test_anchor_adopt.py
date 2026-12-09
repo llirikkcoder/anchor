@@ -133,5 +133,28 @@ class AdoptTest(Base):
         self.assertEqual(out.getvalue(), '')
 
 
+class SessionStartStdinTest(unittest.TestCase):
+    """Хук старта читает source со stdin, но не виснет, если stdin открыт и пуст (09.12.2026)."""
+
+    def test_open_empty_stdin_does_not_hang(self):
+        import subprocess
+        hook = Path(__file__).resolve().parents[1] / 'hooks' / 'anchor-session-start.sh'
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(['git', 'init', '-q', d], check=True)
+            env = dict(os.environ, ANCHOR_LINK_BIN='0', PATH='/usr/bin:/bin')   # без herdr и bd
+            p = subprocess.Popen(['sh', str(hook)], cwd=d, env=env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                p.wait(timeout=15)              # stdin не закрываем — как у чужого вызывающего
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+                self.fail('хук старта повис на чтении stdin')
+            finally:
+                for f in (p.stdin, p.stdout, p.stderr):
+                    f.close()
+            self.assertEqual(p.returncode, 0)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -17,12 +17,19 @@
 set -u
 
 # Источник старта (startup | resume | clear | compact) — из JSON хука на stdin.
-# Руками из терминала stdin пуст или это tty: тогда считаем startup.
+# Claude Code пишет его сразу и закрывает stdin. Чужой вызов (терминал, тест,
+# другой скрипт) может оставить stdin открытым без данных: ждём не больше
+# секунды и считаем startup — хук не должен виснуть никогда.
 hook_source=startup
 if [ ! -t 0 ]; then
-  hook_source=$(python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("source") or "startup")
-except Exception: print("startup")' 2>/dev/null || echo startup)
+  hook_source=$(python3 -c 'import json, select, sys
+src = "startup"
+try:
+    if select.select([sys.stdin], [], [], 1)[0]:
+        src = json.loads(sys.stdin.read() or "{}").get("source") or "startup"
+except Exception:
+    pass
+print(src)' 2>/dev/null || echo startup)
 fi
 
 git rev-parse --git-dir >/dev/null 2>&1 || exit 0
