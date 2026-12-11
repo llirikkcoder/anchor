@@ -156,6 +156,18 @@ def sources_section(root, code):
     return {"data": res} if res else nodata("исполняемых файлов в .anchor/ticket-sources/ нет")
 
 
+def source_brief(name, output):
+    """Источник в ИТОГ: первая строка до 80 знаков; JSON с version (стенд) — только версия."""
+    first = output.splitlines()[0].strip()
+    try:
+        d = json.loads(first)
+        if isinstance(d, dict) and d.get("version"):
+            return f"{name}: {d['version']}"
+    except ValueError:
+        pass
+    return f"{name}: " + (first if len(first) <= 80 else first[:79] + "…")
+
+
 def summary(code, r):
     parts = []
     g = r["git"]["data"]
@@ -183,10 +195,13 @@ def summary(code, r):
         parts.append("панели нет")
     b = r["beads"]["data"]
     if b:
-        parts.append("beads " + ", ".join(f"{x['id']} {x['status']}" for x in b))
+        counts = {}
+        for x in b:
+            counts[x["status"]] = counts.get(x["status"], 0) + 1
+        parts.append("beads: " + ", ".join(f"{n} {st}" for st, n in counts.items()))
     for s in (r["sources"]["data"] or []):
         if s["ok"] and s["output"]:
-            parts.append(f"{s['name']}: " + s["output"].splitlines()[0][:80])
+            parts.append(source_brief(s["name"], s["output"]))
     return code + ": " + ", ".join(parts) + "."
 
 
