@@ -73,6 +73,7 @@ DESCRIPTIONS = {
     'ANCHOR_TICKET_RE': 'Шаблон кода тикета для сводки статуса',
     'ANCHOR_TICKET_STATUS_CMD': 'Команда чтения статуса тикета; обзор её не исполняет',
     'ANCHOR_CODE_RE': 'Шаблон кода тикета в коммитах доставки',
+    'ANCHOR_DEPLOY_TAG_GLOB': 'Шаблон тегов выкатки для anchor-ticket (по умолчанию yc-2*)',
     'ANCHOR_BASH_PITFALLS': 'Режим проверки shell-команд: count или block',
 }
 
