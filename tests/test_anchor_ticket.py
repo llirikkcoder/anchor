@@ -113,6 +113,31 @@ class Ticket(unittest.TestCase):
         self.assertIn('коммитов в origin/main: 1', out.stdout)
         self.assertIn('good: статус: READY FOR TEST', out.stdout)
 
+    def test_summary_stays_short_on_big_ticket(self):
+        self.merge_to_main('TST-11: правка')
+        items = [{'id': f'p-{i}', 'title': f'TST-11: шаг {i}', 'status': st}
+                 for i, st in enumerate(['open', 'in_progress', 'open', 'closed'])]
+        self.write_tool('bd', "echo '" + json.dumps(items, ensure_ascii=False) + "'")
+        d = self.repo / '.anchor' / 'ticket-sources'
+        d.mkdir(parents=True)
+        for name, body in (('stand', "echo '{\"version\":\"yc-2026-12-11f\"}'"),
+                           ('tracker', 'echo "' + 'длинный статус ' * 20 + '"\necho "вторая строка"')):
+            (d / name).write_text('#!/bin/sh\n' + body + '\n')
+            (d / name).chmod(0o755)
+        out = self.run_ticket('TST-11').stdout
+        itog = out.split('ИТОГ:')[1].strip()
+        self.assertIn('beads: 2 open, 1 in_progress, 1 closed', itog)
+        self.assertNotIn('p-0', itog)
+        self.assertIn('stand: yc-2026-12-11f', itog)
+        self.assertNotIn('"version"', itog)
+        self.assertNotIn('вторая строка', itog)
+        tracker = [x for x in itog.split(', ') if x.startswith('tracker:')][0]
+        self.assertLessEqual(len(tracker), len('tracker: ') + 81)
+        self.assertTrue(tracker.rstrip('.').endswith('…'))
+        # полный вывод источников и список задач — в разделах, не в ИТОГ
+        self.assertIn('p-0', out)
+        self.assertIn('вторая строка', out)
+
     def test_unknown_code_and_bad_code(self):
         out = self.run_ticket('TST-404')
         self.assertEqual(out.returncode, 1)
