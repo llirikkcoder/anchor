@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""
+anchor-ticket — что с тикетом: из источников, а не из памяти техлида.
+
+ЗАЧЕМ. 11–12.12.2026 карточка числилась «ждёт человека», а второй разработчик
+её уже чинил; аналитик собирал факты по одному тесту из пяти мест. Команда
+сводит факты тикета в одном выводе. Только читает: ничего не пишет, не
+фетчит (git — по состоянию последнего fetch), стенд и трекер не трогает.
+
+  anchor-ticket <КОД> [--json]
+  ANCHOR_CODE_RE='[A-Z][A-Z0-9]+-[0-9]+'   шаблон кода
+  ANCHOR_DEPLOY_TAG_GLOB='yc-2*'           теги выкатки
+  BEADS_DIR                                каталог beads (как у bd)
+
+Разделы: git, выкатка, панели, beads, источники проекта. Каждый — факт с
+источником или «нет данных: <почему>»; ошибка одного источника не роняет
+остальные. Источники проекта — исполняемые `.anchor/ticket-sources/*` в
+репозитории (контракт: templates/ticket-sources/README.md).
+Код выхода: 0 — что-то найдено, 1 — по коду нигде ничего, 2 — код не по шаблону.
+Общие страницы (ArtifactData) команда не читает — их агент смотрит отдельно.
+"""
+
+from anchor_settings import getenv
+from anchor_tickets import code_pattern, code_rx, live_agents, pane_hits, subject_code
+import json, os, re, stat, subprocess, sys
+
+SOURCE_TIMEOUT = 20
+PAGES_NOTE = "Общие страницы (ArtifactData) команда не читает — их агент смотрит отдельно."
+
+
+def run(*cmd, cwd=None, timeout=30, env=None):
+    """(код, stdout, stderr); не нашли программу / завис — код 127 / 124."""
+    try:
+        p = subprocess.run(list(cmd), capture_output=True, text=True, cwd=cwd, timeout=timeout, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except OSError as e:
+        return 127, "", str(e)
+    except subprocess.TimeoutExpired:
+        return 124, "", f"таймаут {timeout} с"
+
+
+def nodata(why):
+    return {"data": None, "nodata": why}
+
+
+def git_section(code, code_re):
+    rc, top, err = run("git", "rev-parse", "--show-toplevel")
+    if rc:
+        return nodata("не git-репозиторий"), None, None
+    root = top.strip()
+    rc, _, err = run("git", "rev-parse", "--verify", "-q", "origin/main", cwd=root)
+    if rc:
+        return nodata("нет origin/main (git fetch не делали?)"), root, None
+    rc, out, err = run("git", "log", "origin/main", "--format=%H%x1f%cs%x1f%s", cwd=root)
+    if rc:
+        return nodata("git log: " + (err.strip() or "не сработал")), root, None
+    commits = []
+    for line in out.splitlines():
+        sha, date, subj = (line.split("\x1f") + ["", ""])[:3]
+        if subject_code(subj, code_re) == code:
+            commits.append({"sha": sha, "date": date, "subject": subj})
+    main_tree = run("git", "rev-parse", "origin/main^{tree}", cwd=root)[1].strip()
+    rx = code_rx(code)
+    branches = []
+    rc, out, _ = run("git", "for-each-ref", "refs/heads", "refs/remotes/origin",
+                     "--format=%(refname:short)", cwd=root)
+    for ref in out.split() if rc == 0 else []:
+        if ref in ("origin", "origin/HEAD", "origin/main", "main") or not rx.search(ref.lower()):
+            continue
+        anc = run("git", "merge-base", "--is-ancestor", ref, "origin/main", cwd=root)[0] == 0
+        merged = anc
+        if not anc:  # squash: слияние ветки в main ничего не меняет в дереве main
+            rc2, o2, _ = run("git", "merge-tree", "--write-tree", "origin/main", ref, cwd=root)
+            merged = rc2 == 0 and o2.split("\n", 1)[0].strip() == main_tree
+        branches.append({"ref": ref, "merged": merged})
+    trees = []
+    rc, out, _ = run("git", "worktree", "list", "--porcelain", cwd=root)
+    cur = {}
+    for line in (out.splitlines() if rc == 0 else []) + [""]:
+        if not line:
+            if cur.get("worktree") and (rx.search(os.path.basename(cur["worktree"]).lower())
+                                        or rx.search(cur.get("branch", "").lower())):
+                trees.append({"path": cur["worktree"], "branch": cur.get("branch", "").replace("refs/heads/", "") or "(detached)"})
+            cur = {}
+        elif " " in line:
+            k, v = line.split(" ", 1)
+            cur[k] = v
+    return {"data": {"commits": commits, "branches": branches, "worktrees": trees}}, root, commits
+
+
+def deploy_section(root, commits, glob):
+    if root is None:
+        return nodata("нет репозитория")
+    if commits is None:
+        return nodata("нет данных git (origin/main)")
+    if not commits:
+        return {"data": {"glob": glob, "tag": None, "unreleased": [], "note": "в main коммитов тикета нет"}}
+    rc, out, err = run("git", "tag", "--list", glob, cwd=root)
+    if rc:
+        return nodata("git tag: " + (err.strip() or "не сработал"))
+    if not out.split():
+        return nodata(f"тегов по шаблону {glob} нет")
+
+    def first_tag(sha):
+        rc, o, _ = run("git", "tag", "--contains", sha, "--list", glob, "--sort=creatordate", cwd=root)
+        return (o.split() or [None])[0] if rc == 0 else None
+    tag = first_tag(commits[0]["sha"])  # git log — от новых к старым: [0] последний
+    unreleased = [c["sha"][:9] for c in commits if first_tag(c["sha"]) is None]
+    return {"data": {"glob": glob, "tag": tag, "unreleased": unreleased}}
+
+
+def panes_section(code):
+    agents = live_agents()
+    if agents is None:
+        return nodata("herdr agent list не ответил")
+    return {"data": [{"name": a.get("name") or "-", "pane": a.get("pane_id"), "status": a.get("agent_status")}
+                     for a in pane_hits(code, agents)]}
+
+
+def beads_section(code):
+    rc, out, err = run("bd", "list", "--all", "--title-contains", code, "--json", "--brief", "--limit", "0",
+                       timeout=30)
+    if rc == 127:
+        return nodata("bd не найден")
+    if rc:
+        return nodata("bd: " + (err.strip().splitlines() or ["не сработал"])[-1])
+    try:
+        items = json.loads(out or "[]")
+    except ValueError:
+        return nodata("bd вернул не JSON")
+    rx = code_rx(code)
+    return {"data": [{"id": i.get("id"), "status": i.get("status"), "assignee": i.get("assignee") or "—",
+                      "title": (i.get("title") or "")[:90]}
+                     for i in items if rx.search((i.get("title") or "").lower())]}
+
+
+def sources_section(root, code):
+    if root is None:
+        return nodata("нет репозитория")
+    d = os.path.join(root, ".anchor", "ticket-sources")
+    if not os.path.isdir(d):
+        return nodata("в репозитории нет .anchor/ticket-sources/")
+    res = []
+    for name in sorted(os.listdir(d)):
+        path = os.path.join(d, name)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)) or name.startswith("."):
+            continue
+        rc, out, err = run(path, code, cwd=root, timeout=SOURCE_TIMEOUT)
+        if rc == 0:
+            res.append({"name": name, "ok": True, "output": out.rstrip()})
+        else:
+            why = err.strip().splitlines()[-1] if err.strip() else ""
+            res.append({"name": name, "ok": False,
+                        "output": out.rstrip(),
+                        "nodata": f"код выхода {rc}" + (f": {why}" if why else "")})
+    return {"data": res} if res else nodata("исполняемых файлов в .anchor/ticket-sources/ нет")
+
+
+def summary(code, r):
+    parts = []
+    g = r["git"]["data"]
+    if g is None:
+        parts.append("git недоступен")
+    elif g["commits"]:
+        dep = r["deploy"]["data"]
+        if dep is None:
+            parts.append("слито в main, выкатка не определена")
+        elif dep.get("unreleased"):
+            parts.append("слито, не выкачено" if not dep["tag"] else f"выкачено в {dep['tag']}, но часть коммитов не выкачена")
+        elif dep.get("tag"):
+            parts.append(f"слито, выкачено в {dep['tag']}")
+    elif g["branches"]:
+        unm = sorted({b["ref"].replace("origin/", "", 1) for b in g["branches"] if not b["merged"]})
+        parts.append("в main нет; ветка " + (", ".join(unm) + " не слита" if unm else "слита без коммитов с кодом"))
+    elif g["worktrees"]:
+        parts.append("в main нет; есть только дерево")
+    else:
+        parts.append("в git следов нет")
+    p = r["panes"]["data"]
+    if p:
+        parts.append("панель " + ", ".join(f"{x['pane']} {x['status']}" for x in p))
+    elif p == []:
+        parts.append("панели нет")
+    b = r["beads"]["data"]
+    if b:
+        parts.append("beads " + ", ".join(f"{x['id']} {x['status']}" for x in b))
+    for s in (r["sources"]["data"] or []):
+        if s["ok"] and s["output"]:
+            parts.append(f"{s['name']}: " + s["output"].splitlines()[0][:80])
+    return code + ": " + ", ".join(parts) + "."
+
+
+def found_anything(r):
+    g = r["git"]["data"] or {}
+    return bool(g.get("commits") or g.get("branches") or g.get("worktrees")
+                or r["panes"]["data"] or r["beads"]["data"]
+                or any(s["ok"] and s["output"] for s in (r["sources"]["data"] or [])))
+
+
+def emit(code, r):
+    def sect(title, sec, body):
+        print(f"## {title}")
+        if sec["data"] is None:
+            print(f"нет данных: {sec['nodata']}")
+        else:
+            body(sec["data"])
+        print()
+
+    def git_body(d):
+        if d["commits"]:
+            c = d["commits"][0]
+            print(f"коммитов в origin/main: {len(d['commits'])}; последний {c['sha'][:9]} {c['date']} {c['subject'][:90]}")
+        else:
+            print("коммитов с кодом в origin/main: 0")
+        for b in d["branches"]:
+            print(f"ветка {b['ref']}: {'слита в origin/main' if b['merged'] else 'НЕ слита в origin/main'}")
+        if not d["branches"]:
+            print("веток с кодом нет")
+        for t in d["worktrees"]:
+            print(f"дерево {t['path']} ({t['branch']})")
+        if not d["worktrees"]:
+            print("деревьев с кодом нет")
+
+    def deploy_body(d):
+        if d.get("note"):
+            print(d["note"])
+            return
+        print(f"тег (шаблон {d['glob']}): " + (d["tag"] or "ни один тег не содержит последний коммит тикета"))
+        print("слито, не выкачено: " + (", ".join(d["unreleased"]) if d["unreleased"] else "нет"))
+
+    def panes_body(d):
+        for x in d:
+            print(f"{x['name']}\t{x['pane']}\t{x['status']}")
+        if not d:
+            print("панели нет")
+
+    def beads_body(d):
+        for x in d:
+            print(f"{x['id']}\t{x['status']}\t{x['assignee']}\t{x['title']}")
+        if not d:
+            print("задач с кодом в заголовке нет")
+
+    def src_body(d):
+        for s in d:
+            print(f"--- {s['name']}")
+            if s["ok"]:
+                print(s["output"] or "(пусто)")
+            else:
+                print(f"нет данных: {s['nodata']}")
+                if s["output"]:
+                    print(s["output"])
+
+    print(f"# {code}\n")
+    sect("git", r["git"], git_body)
+    sect("выкатка", r["deploy"], deploy_body)
+    sect("панели", r["panes"], panes_body)
+    sect("beads", r["beads"], beads_body)
+    sect("источники проекта", r["sources"], src_body)
+    print(PAGES_NOTE)
+    print(f"ИТОГ: {summary(code, r)}")
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != "--json"]
+    as_json = "--json" in sys.argv[1:]
+    if len(args) != 1 or args[0].startswith("-"):
+        sys.exit(__doc__)
+    code_re = code_pattern()
+    code = args[0].upper()
+    if not re.fullmatch(code_re.pattern.strip("\\b"), code):
+        print(f"«{args[0]}» не похоже на код тикета (шаблон {code_re.pattern})", file=sys.stderr)
+        return 2
+    glob = getenv("ANCHOR_DEPLOY_TAG_GLOB", "yc-2*")
+    g, root, commits = git_section(code, code_re)
+    r = {"git": g, "deploy": deploy_section(root, commits, glob), "panes": panes_section(code),
+         "beads": beads_section(code), "sources": sources_section(root, code)}
+    if as_json:
+        out = {"code": code, **r, "pages_note": PAGES_NOTE, "summary": summary(code, r)}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        emit(code, r)
+    return 0 if found_anything(r) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
