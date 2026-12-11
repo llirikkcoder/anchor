@@ -11,13 +11,38 @@ anchor-deployed — какие тикеты приехали на стенд с 
 тегом. Решение, переводить ли тикет (например, правка лишь документа),
 остаётся за оркестратором: скрипт только перечисляет.
 
+Рядом с кодом — живая панель воркера этого тикета (herdr agent list: имя
+агента или каталог дерева с кодом, «as2889» = «AS-2889»): ей сигнал «твой код
+на стенде» (workers.md, «Выкатка закончена»). 11.12.2026 тикет AS-2889
+остался «готов к выкатке», а его воркер не узнал, что код уже на стенде.
+
   anchor-deployed <прошлый тег> <новый тег>
   ANCHOR_CODE_RE='[A-Z][A-Z0-9]+-[0-9]+'   шаблон кода (по умолчанию такой)
-Печатает «КОД  коммитов  первый заголовок». Только читает.
+Печатает «КОД  коммитов  первый заголовок  панель». Только читает.
 """
 
 from anchor_settings import getenv
-import os, re, subprocess, sys
+import json, os, re, subprocess, sys
+
+
+def live_agents():
+    """Агенты herdr или None, если herdr не ответил (тогда «панель ?»)."""
+    try:
+        p = subprocess.run(["herdr", "agent", "list"], capture_output=True, text=True, timeout=20)
+        return json.loads(p.stdout or "{}").get("result", {}).get("agents", []) if p.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def panes_for(code, agents):
+    prefix, _, num = code.partition("-")
+    rx = re.compile(r"(?<![a-z0-9])" + re.escape(prefix.lower()) + r"-?" + re.escape(num) + r"(?!\d)")
+    hits = []
+    for a in agents:
+        where = [os.path.basename((a.get("cwd") or "").rstrip("/")).lower(), (a.get("name") or "").lower()]
+        if any(rx.search(w) for w in where):
+            hits.append(f"{a.get('pane_id')} {a.get('name') or '-'} ({a.get('agent_status')})")
+    return ", ".join(hits) or "панели нет"
 
 if len(sys.argv) != 3:
     sys.exit(__doc__)
@@ -41,7 +66,11 @@ for rec in p.stdout.split("\x1e"):
         n, first = seen.get(code, (0, subj))
         seen[code] = (n + 1, first)
 
+agents = live_agents() if seen else []
+if agents is None:
+    print("herdr agent list не ответил — панели воркеров не проверены", file=sys.stderr)
 for code, (n, subj) in sorted(seen.items()):
-    print(f"{code}\t{n}\t{subj[:90]}")
+    pane = "панель ?" if agents is None else panes_for(code, agents)
+    print(f"{code}\t{n}\t{subj[:90]}\t{pane}")
 if not seen:
     print(f"в {old}..{new} кодов тикетов нет")
