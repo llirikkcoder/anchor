@@ -296,7 +296,7 @@ def tab_title(t: dict, pane: str = "") -> str:
 
 
 def label_panel(t: dict, pane: str, tree: str) -> None:
-    """Подпись вкладки и пространства — «<тикет> <pane_id> <суть>». Хук старта сессии
+    """Подпись внутренней вкладки — «<тикет> <pane_id> <суть>». Хук старта сессии
     ставит заголовок якоря из beads; файл `.anchor/tab-title` велит ему оставить это имя."""
     title = tab_title(t, pane)
     d = os.path.join(tree, ".anchor")
@@ -314,8 +314,6 @@ def label_panel(t: dict, pane: str, tree: str) -> None:
         info = herdr_json("pane", "get", pane)["pane"]
         if info.get("tab_id"):
             sh("herdr", "tab", "rename", info["tab_id"], title, check=False)
-        ws = info.get("workspace_id") or pane.split(":")[0]
-        sh("herdr", "workspace", "rename", ws, title, check=False)
     except Fail as e:
         log(f"подпись {title!r} не поставлена: {e}")
 
@@ -344,7 +342,7 @@ def open_plan(tr: dict, t: dict) -> dict:
 def open_under_orchestrator(tr: dict, t: dict, path: str) -> str:
     """worktree open под пространством оркестратора; для чужого репозитория — рядом (см. open_plan)."""
     plan = open_plan(tr, t)
-    args = ("--path", path, "--label", tab_title(t), "--no-focus", "--trust-repository")
+    args = ("--path", path, "--label", t.get("workspace_label") or t["name"], "--no-focus", "--trust-repository")
     if not plan["move"]:
         return herdr_json("worktree", "open", *plan["where"], *args)["root_pane"]["pane_id"]
     if not plan["source_ws"]:
