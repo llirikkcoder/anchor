@@ -46,3 +46,9 @@
 Когда: anchor-formula apply
 Тогда: первый готовый шаг — «Воспроизвести … падающим сценарием», в теме format 1
 Проверка: python3 -m unittest -q tests.test_anchor_formula.FormulaTest.test_apply_pours_molecule_and_topic
+
+## Обновление подписи вкладки сохраняет имя пространства Herdr
+Дано: у воркера есть пространство с именем роли и вкладка темы
+Когда: очередь подписывает вкладку после запуска
+Тогда: вкладка получает тикет, pane_id и суть, а имя пространства сохраняется
+Проверка: python3 -m unittest -q tests.test_worker_requests.QueueLabelTests.test_label_panel_preserves_workspace_and_writes_tab_marker

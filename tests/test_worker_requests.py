@@ -219,6 +219,7 @@ class QueueLabelTests(Base):
             pane = self.q.open_under_orchestrator(t['trees'][0], t, '/p')
         self.assertEqual(pane, 'w8Q:p1')
         opened = [c for c in calls if c[:2] == ('worktree', 'open')][0]
+        self.assertEqual(opened[opened.index('--label') + 1], t['name'])
         self.assertEqual(opened[opened.index('--workspace') + 1], 'w8C')  # не w2: оно бы дало worktree_not_found
         self.assertEqual(moved, [('workspace.move_block', {'workspace_ids': ['w8Q'], 'before_workspace_id': 'w3'})])
 
@@ -232,13 +233,14 @@ class QueueLabelTests(Base):
             if a[:2] == ('workspace', 'list'):
                 return {'workspaces': [{'workspace_id': 'w2', 'worktree': {'repo_root': '/r'}}]}
             return {'root_pane': {'pane_id': 'w2:p9'}}
-        t = self.topic(orchestrator='boss')
+        t = self.topic(orchestrator='boss', workspace_label='Аналитик')
         with patch.object(self.q, 'herdr_json', side_effect=fake):
             self.assertEqual(self.q.open_under_orchestrator(t['trees'][0], t, '/p'), 'w2:p9')
         opened = [c for c in calls if c[:2] == ('worktree', 'open')][0]
+        self.assertEqual(opened[opened.index('--label') + 1], 'Аналитик')
         self.assertEqual(opened[opened.index('--workspace') + 1], 'w2')
 
-    def test_label_panel_renames_tab_and_workspace_and_writes_marker(self):
+    def test_label_panel_preserves_workspace_and_writes_tab_marker(self):
         tree = self.root / 'tree'
         subprocess.run(['git', 'init', '-q', str(tree)], check=True)
         with patch.dict(os.environ, self.env):
@@ -247,7 +249,7 @@ class QueueLabelTests(Base):
         self.assertEqual((tree / '.anchor' / 'tab-title').read_text().strip(), title)
         calls = self.herdr_calls()
         self.assertIn(['tab', 'rename', 'w9:t1', title], calls)
-        self.assertIn(['workspace', 'rename', 'w9', title], calls)
+        self.assertFalse(any(c[:2] == ['workspace', 'rename'] for c in calls))
         self.assertIn('/.anchor/tab-title', (tree / '.git' / 'info' / 'exclude').read_text())
 
 
