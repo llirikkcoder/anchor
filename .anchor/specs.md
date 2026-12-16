@@ -52,3 +52,9 @@
 Когда: очередь подписывает вкладку после запуска
 Тогда: вкладка получает тикет, pane_id и суть, а имя пространства сохраняется
 Проверка: python3 -m unittest -q tests.test_worker_requests.QueueLabelTests.test_label_panel_preserves_workspace_and_writes_tab_marker
+
+## новый ответ требует подтверждения от каждого дерева
+Дано: два воркера ждут одного решения и почта может повторить доставку после сбоя
+Когда: оба обработали ответ и владелец изменил решение
+Тогда: повторная доставка одной версии не дублирует письмо, старая версия не закрывает новую
+Проверка: python3 -m unittest -q tests.test_decisions.Decisions.test_fanout_retry_after_read_and_revised_answer
