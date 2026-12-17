@@ -93,6 +93,10 @@ def register(db, a, common, now):
         raise ValueError("Нужны разные варианты ответа")
     matches = [q for q in db.values() if (q["ticket"], q["key"]) == (a.ticket, a.key)]
     active = next((q for q in matches if not q["revision"]), None)
+    # Тот же вопрос уже решён: новый адресат присоединяется к нему и получает
+    # действующий ответ со следующим sync --deliver, человека не спрашивают снова.
+    active = active or max((q for q in matches if q["status"] == "resolved"),
+                           key=lambda q: q["created"], default=None)
     if active:
         if a.id and a.id != active["id"]:
             raise ValueError("Уже есть вопрос " + active["id"])
@@ -100,6 +104,9 @@ def register(db, a, common, now):
             ref = branch(tree)
             if active["branches"].setdefault(tree, ref) != ref:
                 raise ValueError("Сменилась ветка адресата " + tree)
+        if active["revision"]:
+            active["history"].extend(dict(at=now.isoformat(), event="join", value=tree)
+                                     for tree in sorted(trees - set(active["trees"])))
         active["trees"] = sorted(trees.union(active["trees"]))
         active["blocks"] = sorted(set(active["blocks"] + a.blocks))
         return active

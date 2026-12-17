@@ -61,7 +61,23 @@ class Decisions(unittest.TestCase):
         self.cli("resolve", "q", "No")
         self.cli("ack", "q", "1", "old", fail=True)
         self.assertEqual(self.cli("attention")[0]["ack"], {})
-        self.assertEqual(self.cli(*self.args)["precedents"], ["q"])
+        self.assertEqual(self.cli(*self.args)["answer"], "No")
+        other = self.cli(*self.args[:2], "T2", *self.args[3:])
+        self.assertEqual((other["status"], other["precedents"]), ("open", ["q"]))
+
+    def test_late_asker_joins_resolved_question(self):
+        self.cli(*self.args, "--id", "q")
+        self.cli("resolve", "q", "Yes")
+        self.cli("sync", "--deliver")
+        self.cli("ack", "q", "1", "done")
+        late = self.cli(*self.args, "--id", "q", cwd=self.peer)
+        self.assertEqual((late["id"], late["answer"], late["revision"]), ("q", "Yes", 1))
+        self.assertEqual(self.cli(*self.args, cwd=self.peer)["id"], "q")
+        self.assertEqual([q["id"] for q in self.cli("attention")], ["q"])
+        self.cli("sync", "--deliver")
+        self.assertEqual(len(list(self.mail.glob("*/new/*"))), 2)
+        self.cli("ack", "q", "1", "done", cwd=self.peer)
+        self.assertEqual(self.cli("attention"), [])
 
     def test_defer_delegate_dismiss_and_distinct_questions(self):
         self.cli(*self.args, "--id", "a")
