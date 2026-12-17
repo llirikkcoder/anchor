@@ -112,13 +112,20 @@ def box(tree: str) -> Path:
     return mail_root() / slug(tree)
 
 
-def deliver(tree: str, sender: str, text: str) -> Path:
+def deliver(tree: str, sender: str, text: str, delivery_id=None) -> Path:
     b = box(tree)
     for sub in ("tmp", "new", "read"):
         (b / sub).mkdir(parents=True, exist_ok=True)
     (b / "tree").write_text(tree + "\n", encoding="utf-8")
     now = datetime.datetime.now(datetime.timezone.utc)
     mid = f"{now:%Y%m%d-%H%M%S}-{secrets.token_hex(3)}"
+    if delivery_id:
+        # Повтор после сбоя между доставкой и записью состояния отправителя.
+        mid = "decision-" + delivery_id
+        for sub in ("new", "read"):
+            existing = b / sub / f"{mid}.json"
+            if existing.exists():
+                return existing
     msg = {"id": mid, "from": sender, "tree": tree,
            "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "text": text}
     tmp = b / "tmp" / f"{mid}.json"
@@ -176,10 +183,18 @@ def render(msgs, left) -> str:
 
 
 def cmd_send(args) -> int:
+    delivery_id = None
     wake, sender, rest = False, "", []
     i = 0
     while i < len(args):
-        if args[i] == "--wake":
+        if args[i] == "--delivery-id" and i + 1 < len(args):
+            delivery_id = args[i + 1]
+            if not re.fullmatch("[0-9a-f]{64}", delivery_id):
+                print("anchor-mail: --delivery-id — 64 шестнадцатеричных знака (sha256)",
+                      file=sys.stderr)
+                return 2
+            i += 1
+        elif args[i] == "--wake":
             wake = True
         elif args[i] == "--from" and i + 1 < len(args):
             sender = args[i + 1]
@@ -191,13 +206,13 @@ def cmd_send(args) -> int:
         print("anchor-mail send <кому> \"<текст>\" [--from <имя>] [--wake]", file=sys.stderr)
         return 2
     to, text = rest
-    panes = herdr_panes()
+    panes = [] if sender and os.path.isdir(to) else herdr_panes()
     tree, pane = resolve(to, panes)
     if not tree:
         print(f"anchor-mail: «{to}» — нет такого агента в herdr agent list и нет такого каталога",
               file=sys.stderr)
         return 2
-    dst = deliver(tree, sender or my_name(panes), text)
+    dst = deliver(tree, sender or my_name(panes), text, delivery_id)
     print(f"письмо в ящик {tree}: {dst.name}")
     if wake:
         if pane is None:
