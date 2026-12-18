@@ -120,6 +120,22 @@ if [ -n "$here" ] && [ "$here" = "$root" ] && command -v herdr >/dev/null 2>&1; 
   fi
 fi
 
+# --- Ментальность техлида -------------------------------------------------
+# Что роль ставит первым, когда приоритеты сталкиваются (mindsets/README.md).
+# Только в основном дереве: воркеру чужая ментальность в контексте — второй
+# верхний уровень приоритетов. Печатается и после сжатия: иначе роль теряет
+# порядок приоритетов ровно тогда, когда контекст уже переписан. Проект может
+# держать свою — .anchor/mindsets/techlead.md основного дерева.
+if [ -n "$here" ] && [ "$here" = "$root" ] && command -v herdr >/dev/null 2>&1; then
+  for mind in "$root/.anchor/mindsets/techlead.md" "$(dirname "$0")/../skills/anchor/mindsets/techlead.md"; do
+    [ -f "$mind" ] || continue
+    printf '\n🧭 Ментальность роли — техлид:\n\n'
+    head -n 40 "$mind"
+    [ "$(wc -l < "$mind")" -le 40 ] || printf '\n   … целиком: %s\n' "$mind"
+    break
+  done
+fi
+
 # --- Подхват живых воркеров после перезапуска оркестратора -----------------
 # Новая сессия (startup, resume, clear) теряет фоновые ожидания worker-done
 # --wait, а новая панель — ещё и имя оркестратора. anchor-status --adopt

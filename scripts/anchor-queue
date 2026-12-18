@@ -14,6 +14,9 @@ anchor-queue — очередь запуска тем с потолком чис
   anchor-queue add <тема.json>     поставить в очередь (описание — ниже)
   anchor-queue list                что ждёт, что запущено, что не встало
   anchor-queue plan <тема.json>    сухой прогон: где встанет воркер и как будет подписан
+  anchor-queue mindset <роль> <дерево>
+                                   вписать или заменить ментальность роли уже
+                                   запущенному воркеру (его файлы роли в дереве)
   anchor-queue run                 запускать, пока очередь не опустеет
   anchor-queue run --once          запустить одну (дождавшись места) и выйти —
                                    оркестратору, чтобы сразу поставить ожидание
@@ -56,6 +59,9 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
                          очередь; агента без имени очередь не запустит — см. SKILL,
                          «Воркер знает, кто его оркестратор»). По нему же выбирается
                          пространство, под которым встанет воркер.
+  mindset  ментальность постоянной роли (reviewer, …): файл
+           <repo>/.anchor/mindsets/<роль>.md или skills/anchor/mindsets/<роль>.md
+           вписывается в CLAUDE.local.md дерева (skills/anchor/mindsets/README.md)
 """
 
 from anchor_settings import getenv, policy
@@ -151,9 +157,37 @@ def load_topic(path: str) -> dict:
     t.setdefault("kind", "claude")
     if t["kind"] not in ("claude", "codex", "agy"):
         raise Fail(f"kind: {t['kind']} — бывает claude, codex или agy")
+    if t.get("mindset"):
+        mindset_file(t)
     t.setdefault("name", PREFIX + t["anchor"].replace(".", "-"))
     t.setdefault("label", t["anchor"])
     return t
+
+
+def mindset_file(t: dict) -> str:
+    """Ментальность роли: сначала проектная, затем общая из навыка."""
+    role = t["mindset"]
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", role):
+        raise Fail(f"mindset: {role} — имя роли латиницей, например reviewer")
+    for d in (os.path.join(t["trees"][0]["repo"], ".anchor", "mindsets"),
+              os.path.join(os.path.dirname(HERE), "skills", "anchor", "mindsets")):
+        path = os.path.join(d, role + ".md")
+        if os.path.isfile(path):
+            return path
+    raise Fail(f"mindset: нет файла {role}.md ни в .anchor/mindsets проекта, ни в навыке")
+
+
+MIND_START, MIND_END = "<!-- anchor:mindset -->", "<!-- /anchor:mindset -->"
+
+
+def mindset_block(t: dict) -> str:
+    """Ментальность текстом, а не ссылкой: файл роли переживает сжатие, ссылку
+    после сжатия никто не откроет. Метки — чтобы `mindset` мог её заменить."""
+    path = mindset_file(t)
+    with open(path, encoding="utf-8") as mf:
+        lines = mf.read().splitlines()
+    tail = f"\n… целиком: {path}\n" if len(lines) > 40 else ""
+    return f"{MIND_START}\n" + "\n".join(lines[:40]) + "\n" + tail + f"{MIND_END}\n"
 
 
 # --- счёт активных --------------------------------------------------------------
@@ -551,6 +585,8 @@ def write_role(t: dict, tree: str, orch: str) -> None:
                 + ("" if os.path.exists(tg) else
                    "  Файла нет: спроси у человека его Telegram id (число)\n"
                    f"  и запиши одной строкой в {tg} (workers.md, «Человек отошёл»).\n"))
+        if t.get("mindset"):
+            f.write("\n---\n\n" + mindset_block(t))
     files = ["CLAUDE.local.md"]
     if t["kind"] == "codex":
         agents = os.path.join(tree, "AGENTS.md")
@@ -969,6 +1005,35 @@ def cmd_plan(path: str) -> None:
     print(f"подпись вкладки: «{tab_title(t, '<pane_id>')}»")
 
 
+def cmd_mindset(role: str, tree: str) -> None:
+    """
+    ЗАЧЕМ (18.12.2026). Очередь пишет ментальность в файл роли только при
+    запуске. Постоянный ревьюер живёт неделями, и перезапуск ради новой
+    ментальности стоит ему очереди PR в контексте (03.12.2026). Здесь блок
+    вписывается в уже лежащие файлы роли, прежний — заменяется.
+    """
+    tree = os.path.abspath(tree)
+    files = [os.path.join(tree, n) for n in ("CLAUDE.local.md", "AGENTS.override.md", "GEMINI.md")]
+    files = [p for p in files if os.path.isfile(p)]
+    if not files:
+        raise Fail(f"{tree}: нет файла роли (CLAUDE.local.md) — воркер не из очереди")
+    common = sh("git", "-C", tree, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    block = mindset_block({"mindset": role, "trees": [{"repo": os.path.dirname(common)}]})
+    for p in files:
+        with open(p, encoding="utf-8") as fh:
+            text = fh.read()
+        a, b = text.find(MIND_START), text.find(MIND_END)
+        if a >= 0 and b > a:
+            text = text[:a] + block + text[b + len(MIND_END):].lstrip("\n")
+        else:
+            text = text.rstrip("\n") + "\n\n---\n\n" + block
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"ментальность {role} → {p}")
+    print("Живая сессия увидит её после сжатия или в новой сессии; сразу — сообщением "
+          "воркеру: «перечитай файл роли, раздел ментальности».")
+
+
 def main() -> None:
     a = sys.argv[1:]
     try:
@@ -976,6 +1041,8 @@ def main() -> None:
             cmd_add(a[1])
         elif a[:1] == ["plan"] and len(a) == 2:
             cmd_plan(a[1])
+        elif a[:1] == ["mindset"] and len(a) == 3:
+            cmd_mindset(a[1], a[2])
         elif a[:1] == ["list"]:
             cmd_list()
         elif a[:1] == ["run"] and a[1:] in ([], ["--once"]):
