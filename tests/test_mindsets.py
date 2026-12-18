@@ -123,5 +123,39 @@ class Queue(Base):
                 Q.mindset_file(self.topic(mindset=role))
 
 
+class LiveWorker(Base):
+    """Ментальность уже запущенному воркеру — без перезапуска темы."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.root / 'wt'
+        git('worktree', 'add', '-q', '-b', 'topic', str(self.wt), cwd=self.repo)
+        self.role = self.wt / 'CLAUDE.local.md'
+        self.role.write_text('# Ты воркер темы anc-abcd.\n', encoding='utf-8')
+
+    def mindset(self, role):
+        with patch('builtins.print'):
+            Q.cmd_mindset(role, str(self.wt))
+        return self.role.read_text(encoding='utf-8')
+
+    def test_appended_to_role_file_keeping_the_role(self):
+        text = self.mindset('reviewer')
+        self.assertIn('Ты воркер темы anc-abcd', text)
+        self.assertIn('# Ментальность: ревьюер', text)
+
+    def test_second_call_replaces_not_duplicates(self):
+        self.mindset('reviewer')
+        self.override('reviewer', '# Ментальность проекта\n')
+        text = self.mindset('reviewer')
+        self.assertEqual(text.count(Q.MIND_START), 1)
+        self.assertIn('Ментальность проекта', text)
+        self.assertNotIn('Ментальность: ревьюер', text)
+
+    def test_tree_without_role_file_rejected(self):
+        self.role.unlink()
+        with self.assertRaises(Q.Fail):
+            self.mindset('reviewer')
+
+
 if __name__ == '__main__':
     unittest.main()
