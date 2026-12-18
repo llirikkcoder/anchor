@@ -52,3 +52,15 @@
 Когда: очередь подписывает вкладку после запуска
 Тогда: вкладка получает тикет, pane_id и суть, а имя пространства сохраняется
 Проверка: python3 -m unittest -q tests.test_worker_requests.QueueLabelTests.test_label_panel_preserves_workspace_and_writes_tab_marker
+
+## техлид получает свою ментальность, воркер — нет
+Дано: основное дерево и worktree темы того же репозитория
+Когда: стартует сессия
+Тогда: в основном дереве хук печатает ментальность техлида, в дереве темы — нет
+Проверка: python3 -m unittest -q tests.test_mindsets.Hook
+
+## постоянный воркер получает ментальность роли в CLAUDE.local.md
+Дано: тема с полем mindset=reviewer
+Когда: очередь пишет роль воркера
+Тогда: текст ментальности ревьюера лежит в CLAUDE.local.md; проектный файл важнее общего; неизвестная роль — отказ
+Проверка: python3 -m unittest -q tests.test_mindsets.Queue

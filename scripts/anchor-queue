@@ -56,6 +56,9 @@ ANCHOR_GUARD      ограда воркера (по умолчанию ~/.local/
                          очередь; агента без имени очередь не запустит — см. SKILL,
                          «Воркер знает, кто его оркестратор»). По нему же выбирается
                          пространство, под которым встанет воркер.
+  mindset  ментальность постоянной роли (reviewer, …): файл
+           <repo>/.anchor/mindsets/<роль>.md или skills/anchor/mindsets/<роль>.md
+           вписывается в CLAUDE.local.md дерева (skills/anchor/mindsets/README.md)
 """
 
 from anchor_settings import getenv, policy
@@ -151,9 +154,24 @@ def load_topic(path: str) -> dict:
     t.setdefault("kind", "claude")
     if t["kind"] not in ("claude", "codex", "agy"):
         raise Fail(f"kind: {t['kind']} — бывает claude, codex или agy")
+    if t.get("mindset"):
+        mindset_file(t)
     t.setdefault("name", PREFIX + t["anchor"].replace(".", "-"))
     t.setdefault("label", t["anchor"])
     return t
+
+
+def mindset_file(t: dict) -> str:
+    """Ментальность роли: сначала проектная, затем общая из навыка."""
+    role = t["mindset"]
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", role):
+        raise Fail(f"mindset: {role} — имя роли латиницей, например reviewer")
+    for d in (os.path.join(t["trees"][0]["repo"], ".anchor", "mindsets"),
+              os.path.join(os.path.dirname(HERE), "skills", "anchor", "mindsets")):
+        path = os.path.join(d, role + ".md")
+        if os.path.isfile(path):
+            return path
+    raise Fail(f"mindset: нет файла {role}.md ни в .anchor/mindsets проекта, ни в навыке")
 
 
 # --- счёт активных --------------------------------------------------------------
@@ -551,6 +569,15 @@ def write_role(t: dict, tree: str, orch: str) -> None:
                 + ("" if os.path.exists(tg) else
                    "  Файла нет: спроси у человека его Telegram id (число)\n"
                    f"  и запиши одной строкой в {tg} (workers.md, «Человек отошёл»).\n"))
+        if t.get("mindset"):
+            # Текстом, а не ссылкой: CLAUDE.local.md переживает сжатие, ссылку
+            # после сжатия никто не откроет.
+            path = mindset_file(t)
+            with open(path, encoding="utf-8") as mf:
+                lines = mf.read().splitlines()
+            f.write("\n---\n\n" + "\n".join(lines[:40]) + "\n")
+            if len(lines) > 40:
+                f.write(f"\n… целиком: {path}\n")
     files = ["CLAUDE.local.md"]
     if t["kind"] == "codex":
         agents = os.path.join(tree, "AGENTS.md")
