@@ -70,3 +70,9 @@
 Когда: техлид зовёт anchor-queue mindset reviewer <дерево>
 Тогда: блок ментальности дописан к роли; повторный вызов заменяет блок, а не дублирует; дерево без файла роли — отказ
 Проверка: python3 -m unittest -q tests.test_mindsets.LiveWorker
+
+## постоянный воркер-маркетолог получает общую роль из навыка
+Дано: тема с полем mindset=marketer и без проектной ментальности маркетолога
+Когда: очередь пишет роль воркера
+Тогда: в CLAUDE.local.md лежит ментальность маркетолога с запретом публиковать и тратить без «да» владельца и путь к справочнику marketing.md; справочник покрывает подчинение, бриф, направления, метрики и сдачу
+Проверка: python3 -m unittest -q tests.test_mindsets.Queue.test_marketer_general_role_written_with_its_limits tests.test_mindsets.MarketerReference

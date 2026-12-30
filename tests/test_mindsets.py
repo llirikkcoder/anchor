@@ -35,12 +35,24 @@ def git(*args, cwd):
 
 class Files(unittest.TestCase):
     def test_each_mindset_fits_one_screen_and_has_all_sections(self):
-        for name in ('techlead', 'reviewer'):
+        for name in ('techlead', 'reviewer', 'marketer'):
             text = (MINDS / f'{name}.md').read_text(encoding='utf-8')
             self.assertLessEqual(len(text.splitlines()), 40, name)
             for section in ('Главный вопрос', 'Приоритеты по порядку', 'Чем жертвую',
                             'Не моё', 'Признаки, что ушёл с роли'):
                 self.assertIn(section, text, name)
+
+
+class MarketerReference(unittest.TestCase):
+    """Справочник маркетолога: ментальность ссылается на него, роль — в roles.md."""
+
+    def test_reference_exists_and_covers_boundaries(self):
+        text = (ROOT / 'skills' / 'anchor' / 'marketing.md').read_text(encoding='utf-8')
+        for section in ('Кому подчиняется', 'Старт: бриф от владельца', 'Что закрывает',
+                        'Метрики', 'Как работает и сдаёт в Anchor', 'Сам не делает никогда'):
+            self.assertIn(section, text)
+        roles = (ROOT / 'skills' / 'anchor' / 'roles.md').read_text(encoding='utf-8')
+        self.assertIn('| **Маркетолог** | постоянный воркер |', roles)
 
 
 class Base(unittest.TestCase):
@@ -107,6 +119,12 @@ class Queue(Base):
         text = self.role(self.topic(mindset='reviewer'))
         self.assertIn('Ты воркер темы anc-abcd', text)
         self.assertIn('# Ментальность: ревьюер', text)
+
+    def test_marketer_general_role_written_with_its_limits(self):
+        text = self.role(self.topic(mindset='marketer'))
+        self.assertIn('# Ментальность: маркетолог', text)
+        self.assertIn('только после «да» владельца продукта', text)
+        self.assertIn('skills/anchor/marketing.md', text)
 
     def test_no_mindset_field_no_mindset(self):
         self.assertNotIn('Ментальность', self.role(self.topic()))
