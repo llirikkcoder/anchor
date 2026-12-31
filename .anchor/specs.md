@@ -82,3 +82,9 @@
 Когда: другой воркер задаёт тот же вопрос, с id доски или без него
 Тогда: нового вопроса нет, воркер получает действующий ответ письмом и подтверждает его
 Проверка: python3 -m unittest -q tests.test_decisions.Decisions.test_late_asker_joins_resolved_question
+
+## постоянный воркер-маркетолог получает общую роль из навыка
+Дано: тема с полем mindset=marketer и без проектной ментальности маркетолога
+Когда: очередь пишет роль воркера
+Тогда: в CLAUDE.local.md лежит ментальность маркетолога с запретом публиковать и тратить без «да» владельца и путь к справочнику marketing.md; справочник покрывает подчинение, бриф, направления, метрики и сдачу
+Проверка: python3 -m unittest -q tests.test_mindsets.Queue.test_marketer_general_role_written_with_its_limits tests.test_mindsets.MarketerReference
