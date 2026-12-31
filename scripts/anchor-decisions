@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Очередь решений одного репозитория. См. docs/decisions.md."""
+import argparse
+from collections import Counter
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def git(path, flag):
+    return subprocess.check_output(
+        ["git", "-C", str(path), "rev-parse", "--path-format=absolute", flag],
+        text=True).strip()
+
+
+def branch(tree):
+    return subprocess.check_output(
+        ["git", "-C", tree, "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+
+
+def timestamp(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if not dt.tzinfo:
+        raise ValueError("Нужен часовой пояс")
+    return dt.astimezone(timezone.utc)
+
+
+def required(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Пустое поле")
+    return value.strip()
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    ask = sub.add_parser("ask", help="Создать вопрос или присоединиться к открытому")
+    for field in ("ticket", "key", "title", "owner", "class", "recommendation"):
+        ask.add_argument("--" + field, required=True, type=required)
+    ask.add_argument("--option", action="append", required=True, type=required)
+    ask.add_argument("--blocks", action="append", type=required, default=[])
+    ask.add_argument("--to", action="append", default=[], help="Путь к worktree")
+    ask.add_argument("--id", help="ID документа доски")
+    for cmd, arg in (("resolve", "answer"), ("delegate", "owner"), ("defer", "until"),
+                     ("dismiss", "reason"), ("ack", "note"), ("show", None)):
+        action = sub.add_parser(cmd)
+        action.add_argument("id")
+        if cmd == "ack":
+            action.add_argument("revision", type=int)
+        if arg:
+            action.add_argument("value", metavar=arg, type=required)
+    sub.add_parser("attention", help="Вопросы и неподтверждённые ответы")
+    sub.add_parser("stats")
+    sync = sub.add_parser("sync", help="Прочитать снимок questions и обработать очередь")
+    sync.add_argument("--board-dir", type=Path)
+    sync.add_argument("--deliver", action="store_true", help="Отправить ответы через anchor-mail")
+    return p
+
+
+def transition(q, event, value, now):
+    if event == "resolve" and q.get("answer") == value:
+        return
+    if q["status"] in ("resolved", "dismissed") and event != "resolve":
+        raise ValueError("Вопрос уже закрыт")
+    if event in ("resolve", "dismiss"):
+        q["source"] = "local"
+        q.update(status="resolved" if event == "resolve" else "dismissed",
+                 revision=q["revision"] + 1, sent=[], ack={})
+        q["answer" if event == "resolve" else "reason"] = value
+    elif event == "delegate":
+        q.update(owner=value, status="open")
+    elif event == "defer":
+        if timestamp(value) <= now:
+            raise ValueError("Укажите время в будущем")
+        q.update(until=value, status="deferred")
+    q["history"].append(dict(at=now.isoformat(), event=event, value=value))
+
+
+def register(db, a, common, now):
+    trees = set()
+    for path in a.to or ["."]:
+        tree = git(path, "--show-toplevel")
+        if git(tree, "--git-common-dir") != common:
+            raise ValueError("Адресат из другого репозитория")
+        trees.add(tree)
+    if len(set(a.option)) < 2:
+        raise ValueError("Нужны разные варианты ответа")
+    matches = [q for q in db.values() if (q["ticket"], q["key"]) == (a.ticket, a.key)]
+    active = next((q for q in matches if not q["revision"]), None)
+    # Тот же вопрос уже решён: новый адресат присоединяется к нему и получает
+    # действующий ответ со следующим sync --deliver, человека не спрашивают снова.
+    active = active or max((q for q in matches if q["status"] == "resolved"),
+                           key=lambda q: q["created"], default=None)
+    if active:
+        if a.id and a.id != active["id"]:
+            raise ValueError("Уже есть вопрос " + active["id"])
+        for tree in trees:
+            ref = branch(tree)
+            if active["branches"].setdefault(tree, ref) != ref:
+                raise ValueError("Сменилась ветка адресата " + tree)
+        if active["revision"]:
+            active["history"].extend(dict(at=now.isoformat(), event="join", value=tree)
+                                     for tree in sorted(trees - set(active["trees"])))
+        active["trees"] = sorted(trees.union(active["trees"]))
+        active["blocks"] = sorted(set(active["blocks"] + a.blocks))
+        return active
+    uid = a.id or os.urandom(8).hex()
+    if uid in db or not re.fullmatch(r"[\w][\w.-]*", uid):
+        raise ValueError("Занятый или неверный id")
+    db[uid] = dict(id=uid, ticket=a.ticket, key=a.key, title=a.title, owner=a.owner,
+                   category=vars(a)["class"], recommendation=a.recommendation,
+                   options=a.option, blocks=sorted(set(a.blocks)), trees=sorted(trees),
+                   branches={t: branch(t) for t in trees},
+                   status="open", revision=0, sent=[], ack={}, created=now.isoformat(),
+                   history=[], precedents=[q["id"] for q in db.values()
+                   if q["status"] == "resolved" and q["key"] == a.key
+                   and q["category"] == vars(a)["class"]])
+    return db[uid]
+
+
+def import_answer(q, folder, now):
+    path = folder / (q["id"] + ".json")
+    if not path.exists():
+        if q.get("boardError"):
+            raise ValueError("Нужен исправленный снимок вопроса")
+        return
+    row = json.loads(path.read_text(encoding="utf8"))
+    if not isinstance(row, dict) or not isinstance(row.get("data", row), dict):
+        raise ValueError("Нужен объект вопроса")
+    row = row.get("data", row)
+    if row.get("status") != "answered":
+        return
+    if row.get("ticket") != q["ticket"]:
+        raise ValueError("Не совпадает тикет " + q["id"])
+    answer = required(row.get("answer"))
+    stamp = timestamp(required(row.get("answeredAt")))
+    if "boardAt" in q and stamp <= timestamp(q["boardAt"]):
+        return
+    if q["status"] == "dismissed" or (q["revision"] and q.get("source") != "board"
+                                      and q["answer"] != answer):
+        raise ValueError("Конфликт с локальным решением " + q["id"])
+    transition(q, "resolve", answer, now)
+    q.update(boardAt=stamp.isoformat(), source="board")
+
+
+def deliver(q, tree, common):
+    if git(tree, "--git-common-dir") != common or git(tree, "--show-toplevel") != tree:
+        raise ValueError("Изменился адресат " + tree)
+    if branch(tree) != q["branches"][tree]:
+        raise ValueError("Сменилась ветка адресата " + tree)
+    token = hashlib.sha256(json.dumps([common, q["id"], q["revision"], tree,
+                                      q.get("answer"), q.get("reason")]).encode()).hexdigest()
+    result = ("Ответ: " + q["answer"] if q["status"] == "resolved"
+              else "Вопрос снят, разрешения нет. " + q["reason"])
+    msg = (f"{q['ticket']} · {q['title']}\nПосле обработки: anchor-decisions ack "
+           f"{q['id']} {q['revision']} '<результат>'\n{result}")
+    subprocess.run([str(Path(__file__).with_name("anchor-mail")), "send", tree, msg,
+                    "--from", "anchor-decisions", "--delivery-id", token],
+                   check=True, stdout=subprocess.DEVNULL)
+    q["sent"].append(tree)
+
+
+def run(db, a, common):
+    now = datetime.now(timezone.utc)
+    for q in db.values():
+        if q["status"] == "deferred" and timestamp(q["until"]) <= now:
+            q["status"] = "open"
+    if a.cmd == "ask":
+        return register(db, a, common, now)
+    if a.cmd == "stats":
+        stats = {}
+        for q in db.values():
+            counts = stats.setdefault(q["category"], Counter())
+            counts[q["status"]] += 1
+            counts["delegations"] += sum(e["event"] == "delegate" for e in q["history"])
+            counts["pending_ack"] += len(q["trees"]) - len(q["ack"]) if q["revision"] else 0
+        return stats
+    if a.cmd in ("sync", "attention"):
+        if a.cmd == "sync" and a.board_dir:
+            if not a.board_dir.is_dir():
+                raise ValueError("Нет каталога выгрузки")
+            for q in db.values():
+                try:
+                    import_answer(q, a.board_dir, now)
+                except (OSError, ValueError) as exc:
+                    q["boardError"] = str(exc)
+                else:
+                    q.pop("boardError", None)
+        pending = []
+        for q in db.values():
+            if q.get("boardError") or q["status"] == "open":
+                pending.append(q)
+            elif q["revision"] and len(q["ack"]) < len(q["trees"]):
+                if a.cmd == "sync" and a.deliver:
+                    for tree in q["trees"]:
+                        if tree not in q["sent"] and tree not in q["ack"]:
+                            try:
+                                deliver(q, tree, common)
+                            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                                q.setdefault("errors", {})[tree] = str(exc)
+                            else:
+                                q.get("errors", {}).pop(tree, None)
+                pending.append(q)
+        return sorted(pending, key=lambda q: (-len(q["blocks"]), q["created"]))
+    if a.id not in db:
+        raise ValueError("Неизвестный вопрос")
+    q = db[a.id]
+    if a.cmd == "ack":
+        tree = git(".", "--show-toplevel")
+        if tree not in q["trees"] or not q["revision"] or q["revision"] != a.revision:
+            raise ValueError("Неверный адресат или устаревшая версия")
+        if branch(tree) != q["branches"][tree]:
+            raise ValueError("Сменилась ветка адресата")
+        if tree not in q["ack"]:
+            q["ack"][tree] = dict(at=now.isoformat(), note=a.value)
+            q["history"].append(dict(event="ack", tree=tree, revision=a.revision, **q["ack"][tree]))
+        q.get("errors", {}).pop(tree, None)
+    elif a.cmd != "show":
+        transition(q, a.cmd, a.value, now)
+    return q
+
+
+def main():
+    a = parser().parse_args()
+    os.umask(0o077)
+    common = git(".", "--git-common-dir")
+    root = Path(common) / "anchor"
+    root.mkdir(exist_ok=True)
+    path = root / "decisions.json"
+    with (root / "decisions.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        db = json.loads(path.read_text()) if path.exists() else {}
+        result = run(db, a, common)
+        if a.cmd not in ("attention", "show", "stats"):
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(db, ensure_ascii=False), encoding="utf8")
+            temp.replace(path)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(a.cmd == "sync" and any(q.get("errors") or q.get("boardError") for q in result))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
