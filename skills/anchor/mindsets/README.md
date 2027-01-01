@@ -58,5 +58,5 @@
 
 Есть: [techlead.md](techlead.md), [reviewer.md](reviewer.md),
 [marketer.md](marketer.md) (что умеет — [marketing.md](../marketing.md)),
-[sales.md](sales.md) (что умеет — [sales.md](../sales.md)).
+[sales.md](sales.md) — продажник (что умеет — [../sales.md](../sales.md)).
 Тестировщика и аналитика добавят по тому же формату, когда эти роли заработают постоянно.
